@@ -130,11 +130,8 @@ pub enum BadPaneId {
 /// about a peer that the shell above acts on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Transport {
-    /// An `ssh` target, verbatim — whatever `ssh` itself understands. Building
-    /// the channel is the multi-host milestone's work; the registry has to be
-    /// able to *hold* one now, or that work arrives as a change to every caller
-    /// instead of a change to this.
-    Ssh(String),
+    /// The peer daemon's base URL.
+    Http(String),
 }
 
 /// A machine in this deployment.
@@ -381,7 +378,7 @@ mod tests {
             Peer::here(host("desktop")),
             Peer::over(
                 host("gpu-box"),
-                Transport::Ssh("alex@gpu-box.lan".to_string()),
+                Transport::Http("http://gpu-box.lan:8911".to_string()),
             ),
         ])
         .expect("two differently-named peers, one of them here");
@@ -396,7 +393,7 @@ mod tests {
         assert!(!gpu.is_here());
         assert_eq!(
             gpu.transport(),
-            Some(&Transport::Ssh("alex@gpu-box.lan".to_string()))
+            Some(&Transport::Http("http://gpu-box.lan:8911".to_string()))
         );
         assert_eq!(registry.peers().len(), 2);
         assert_eq!(registry.get("laptop"), None);
@@ -410,7 +407,7 @@ mod tests {
     fn a_colliding_peer_list_is_refused() {
         let collides = Registry::new(vec![
             Peer::here(host("desktop")),
-            Peer::over(host("DeskTop"), Transport::Ssh("alex@other".to_string())),
+            Peer::over(host("DeskTop"), Transport::Http("http://other".to_string())),
         ]);
         assert_eq!(
             collides.unwrap_err(),
@@ -422,7 +419,7 @@ mod tests {
         assert_eq!(
             Registry::new(vec![Peer::over(
                 host("gpu-box"),
-                Transport::Ssh("alex@gpu-box".to_string())
+                Transport::Http("http://gpu-box".to_string())
             )])
             .unwrap_err(),
             BadRegistry::NoLocalPeer
@@ -441,7 +438,7 @@ mod tests {
             Peer::here(host("desktop")),
             Peer::over(
                 host("gpu-box"),
-                Transport::Ssh("alex@gpu-box.lan".to_string()),
+                Transport::Http("http://gpu-box.lan:8911".to_string()),
             ),
         ])
         .expect("a deployment");

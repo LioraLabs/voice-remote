@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use ayeaye_core::http::hosts::AllowedHosts;
 use ayeaye_core::pane;
-use ayeaye_core::peer::{BadName, HostName, Peer, Registry};
+use ayeaye_core::peer::{BadName, HostName, Peer, Registry, Transport};
 
 use crate::dictate::Voice;
 use crate::fit::{Fits, STATE_FILE};
@@ -45,9 +45,7 @@ pub struct Settings {
     pub allowed_hosts: AllowedHosts,
     /// The shared secret every gated request has to present.
     pub token: String,
-    /// The machines this deployment can see. Today that is this one, as a peer
-    /// with no transport — which is the point: the local machine being a peer
-    /// like any other is what a second machine slots into later.
+    /// The local machine and configured HTTP peers this deployment can see.
     pub peers: Registry,
     /// The tmux the panes are read from. A field rather than a constant so the
     /// suite can point a whole server at its own private tmux server instead of
@@ -104,6 +102,8 @@ pub enum ConfigError {
     /// split back into a different machine, and a deployment that cannot route
     /// its own ids should say so before it answers anything.
     BadName(BadName),
+    /// A peer entry cannot become an unambiguous named HTTP peer.
+    BadPeer(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -125,6 +125,7 @@ impl fmt::Display for ConfigError {
                 out,
                 "{name:?} cannot be this machine's name: it carries a control character"
             ),
+            ConfigError::BadPeer(entry) => write!(out, "invalid peer entry {entry:?}"),
         }
     }
 }
@@ -186,13 +187,37 @@ impl Settings {
         // then a name it can at least be routed by, because every pane id on
         // this machine is qualified with this and there is no "unnamed".
         let here = HostName::new(&machine_name(&env, nodename)).map_err(ConfigError::BadName)?;
+        let mut peers = vec![Peer::here(here)];
+        if let Some(peer_list) = env("PEERS") {
+            for entry in peer_list.split(',') {
+                let (name, url) = entry
+                    .split_once('=')
+                    .filter(|(name, url)| !name.trim().is_empty() && !url.trim().is_empty())
+                    .ok_or_else(|| ConfigError::BadPeer(entry.to_string()))?;
+                let name =
+                    HostName::new(name).map_err(|_| ConfigError::BadPeer(entry.to_string()))?;
+                if peers
+                    .iter()
+                    .any(|peer| peer.name().as_str().eq_ignore_ascii_case(name.as_str()))
+                {
+                    return Err(ConfigError::BadPeer(entry.to_string()));
+                }
+                let url = url.trim();
+                if !matches!(url.split_once("://"), Some(("http" | "https", host)) if !host.is_empty())
+                {
+                    return Err(ConfigError::BadPeer(entry.to_string()));
+                }
+                peers.push(Peer::over(name, Transport::Http(url.to_string())));
+            }
+        }
+        let peers = Registry::new(peers).expect("one local peer and unique peer names");
         let state = state_dir();
         Ok(Settings {
             allowed_hosts: AllowedHosts::new(&bind, port, &extra),
             bind,
             port,
             token,
-            peers: Registry::new(vec![Peer::here(here)]).expect("one peer, and it is this machine"),
+            peers,
             tmux: Tmux::new(),
             // A location rather than a decision, exactly as `Tmux::new()`
             // above is: it is where this user's home is, and a test that cares
@@ -476,7 +501,7 @@ fn choose_state_dir(base: &Path, exists: impl Fn(&Path) -> bool) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConfigError, DEFAULT_PORT, Path, Settings};
+    use super::{ConfigError, Path, Settings, DEFAULT_PORT};
 
     fn no_env(_: &str) -> Option<String> {
         None
@@ -790,6 +815,40 @@ mod tests {
         )
         .expect("a blank nodename is no nodename");
         assert_eq!(blank.peers.here().name().as_str(), "localhost");
+    }
+
+    #[test]
+    fn peers_are_resolved_from_the_bare_setting_name() {
+        let env = |name: &str| {
+            (name == "PEERS")
+                .then(|| "gpu=http://gpu.lan:8911,laptop=https://laptop:8911".to_string())
+        };
+        let settings = resolve(&[], env).expect("HTTP peers should resolve");
+
+        assert_eq!(settings.peers.peers().len(), 3);
+        assert_eq!(
+            settings.peers.get("gpu").unwrap().transport(),
+            Some(&ayeaye_core::peer::Transport::Http(
+                "http://gpu.lan:8911".to_string()
+            ))
+        );
+        assert!(settings.peers.here().is_here());
+    }
+
+    #[test]
+    fn a_bad_peer_entry_names_the_entry_that_refuses_startup() {
+        for (list, bad) in [
+            ("gpu=gpu.lan:8911", "gpu=gpu.lan:8911"),
+            ("gpu=http://", "gpu=http://"),
+            ("gpu=http://gpu,broken", "broken"),
+            ("box=http://other", "box=http://other"),
+            ("gpu=http://one,GPU=http://two", "GPU=http://two"),
+        ] {
+            let refused =
+                resolve(&[], |name| (name == "PEERS").then(|| list.to_string())).unwrap_err();
+            assert_eq!(refused, ConfigError::BadPeer(bad.to_string()));
+            assert!(refused.to_string().contains(bad));
+        }
     }
 
     // AYEAYE-58 — the daemon qualifies every pane id it issues with this name,
