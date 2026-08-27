@@ -532,9 +532,14 @@ fn write_settings(
             )));
         }
     };
-    let after = wanted.iter().fold(before.clone(), |text, (key, value)| {
+    let mut after = wanted.iter().fold(before.clone(), |text, (key, value)| {
         settings::upsert(&text, key, value)
     });
+    if satellite.is_some() {
+        for key in ["VOICE_REMOTE_SPEECH_MODEL", "VOICE_REMOTE_CLEANUP_MODEL"] {
+            after = settings::remove(&after, key);
+        }
+    }
     if after == before && !before.is_empty() {
         return Ok(format!(
             "{} was already correct",
@@ -850,7 +855,9 @@ mod tests {
         std::fs::create_dir_all(places.config_file.parent().unwrap()).unwrap();
         std::fs::write(
             &places.config_file,
-            "AYEAYE_SPEECH_MODEL=whisper\nAYEAYE_CLEANUP_MODEL=qwen\n",
+            "AYEAYE_SPEECH_MODEL=whisper\nAYEAYE_CLEANUP_MODEL=qwen\n\
+             VOICE_REMOTE_SPEECH_MODEL=legacy-whisper\n\
+             VOICE_REMOTE_CLEANUP_MODEL=legacy-qwen\n",
         )
         .unwrap();
         let layout = layout(&root);
@@ -884,6 +891,13 @@ mod tests {
             settings.contains("AYEAYE_CLEANUP_MODEL=\"\"\n"),
             "{settings}"
         );
+        let models = ayeaye_core::model::settings::ModelSettings::resolve(
+            |key| crate::config::layered(key, |_| None, &settings),
+            "",
+        )
+        .unwrap();
+        assert_eq!(models.speech, None, "{settings}");
+        assert_eq!(models.cleanup, None, "{settings}");
         assert_eq!(
             std::fs::read_to_string(&places.token_file).unwrap(),
             "shared\n"
