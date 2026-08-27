@@ -26,6 +26,7 @@ pub mod health;
 pub mod models;
 pub mod notify;
 pub mod overview;
+pub mod peers;
 pub mod probe;
 pub mod process;
 pub mod projects;

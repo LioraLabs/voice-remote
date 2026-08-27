@@ -203,11 +203,17 @@ impl Settings {
                     return Err(ConfigError::BadPeer(entry.to_string()));
                 }
                 let url = url.trim();
-                if !matches!(url.split_once("://"), Some(("http" | "https", host)) if !host.is_empty())
-                {
+                let Some(authority) = url.strip_prefix("http://") else {
+                    return Err(ConfigError::BadPeer(entry.to_string()));
+                };
+                let authority = authority.strip_suffix('/').unwrap_or(authority);
+                if authority.is_empty() || authority.contains(['/', '?', '#']) {
                     return Err(ConfigError::BadPeer(entry.to_string()));
                 }
-                peers.push(Peer::over(name, Transport::Http(url.to_string())));
+                peers.push(Peer::over(
+                    name,
+                    Transport::Http(url.strip_suffix('/').unwrap_or(url).to_string()),
+                ));
             }
         }
         let peers = Registry::new(peers).expect("one local peer and unique peer names");
@@ -501,7 +507,7 @@ fn choose_state_dir(base: &Path, exists: impl Fn(&Path) -> bool) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConfigError, Path, Settings, DEFAULT_PORT};
+    use super::{ConfigError, DEFAULT_PORT, Path, Settings};
 
     fn no_env(_: &str) -> Option<String> {
         None
@@ -821,7 +827,7 @@ mod tests {
     fn peers_are_resolved_from_the_bare_setting_name() {
         let env = |name: &str| {
             (name == "PEERS")
-                .then(|| "gpu=http://gpu.lan:8911,laptop=https://laptop:8911".to_string())
+                .then(|| "gpu=http://gpu.lan:8911,laptop=http://laptop:8911".to_string())
         };
         let settings = resolve(&[], env).expect("HTTP peers should resolve");
 
@@ -840,6 +846,10 @@ mod tests {
         for (list, bad) in [
             ("gpu=gpu.lan:8911", "gpu=gpu.lan:8911"),
             ("gpu=http://", "gpu=http://"),
+            ("gpu=https://gpu", "gpu=https://gpu"),
+            ("gpu=http://gpu/prefix", "gpu=http://gpu/prefix"),
+            ("gpu=http://gpu//", "gpu=http://gpu//"),
+            ("gpu=http://gpu?query", "gpu=http://gpu?query"),
             ("gpu=http://gpu,broken", "broken"),
             ("box=http://other", "box=http://other"),
             ("gpu=http://one,GPU=http://two", "GPU=http://two"),
@@ -849,6 +859,20 @@ mod tests {
             assert_eq!(refused, ConfigError::BadPeer(bad.to_string()));
             assert!(refused.to_string().contains(bad));
         }
+    }
+
+    #[test]
+    fn a_root_slash_is_normalized_before_the_peer_is_used() {
+        let settings = resolve(&[], |name| {
+            (name == "PEERS").then(|| "gpu=http://gpu.lan:8911/".to_string())
+        })
+        .unwrap();
+        assert_eq!(
+            settings.peers.get("gpu").unwrap().transport(),
+            Some(&ayeaye_core::peer::Transport::Http(
+                "http://gpu.lan:8911".to_string()
+            ))
+        );
     }
 
     // AYEAYE-58 — the daemon qualifies every pane id it issues with this name,

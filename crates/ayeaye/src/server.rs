@@ -20,7 +20,7 @@ use ayeaye_core::http::route::{Asset, Gate, Route};
 use ayeaye_core::http::{auth, login, origin, route};
 use ayeaye_core::json;
 use ayeaye_core::pane;
-use ayeaye_core::peer::PaneId;
+use ayeaye_core::peer::{PaneId, Transport};
 use ayeaye_core::prompt;
 use ayeaye_core::tmux::Pane;
 use ayeaye_core::vocab;
@@ -179,6 +179,52 @@ async fn handle(
         }
     }
 
+    // Route pane operations only after the public gates have accepted them.
+    // The spoke receives the request exactly as the browser sent it, including
+    // the qualified id: it owns that id and is the only layer allowed to
+    // validate membership or turn it into a tmux target.
+    let mut body = body;
+    let query_pane = match (route, &method) {
+        (Route::Pane, &Method::GET | &Method::HEAD) => query.id.as_deref(),
+        (Route::Prompt, &Method::GET | &Method::HEAD) => query.pane.as_deref(),
+        _ => None,
+    };
+    if let Some(qualified) = query_pane
+        && let Some(base) = remote(&settings, qualified)
+    {
+        return forward(&settings, base, &method, &uri, &[]).await;
+    }
+    if matches!(
+        route,
+        Route::Resize | Route::Answer | Route::Send | Route::Kill
+    ) && method == Method::POST
+    {
+        let limit = if route == Route::Resize {
+            MAX_RESIZE_BODY
+        } else {
+            MAX_BODY
+        };
+        let bytes = match axum::body::to_bytes(body, limit).await {
+            Ok(bytes) => bytes,
+            Err(_) if route == Route::Resize => {
+                return refused(StatusCode::BAD_REQUEST, "bad json");
+            }
+            Err(_) => return refused(StatusCode::BAD_REQUEST, "bad body"),
+        };
+        let qualified = json::parse(core::str::from_utf8(&bytes).unwrap_or(""))
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("pane")
+                    .and_then(json::Value::text)
+                    .map(str::to_owned)
+            });
+        if let Some(base) = qualified.as_deref().and_then(|id| remote(&settings, id)) {
+            return forward(&settings, base, &method, &uri, &bytes).await;
+        }
+        body = Body::from(bytes);
+    }
+
     match route {
         // The handshake is a GET. The daemon has no `do_POST` route for
         // /login, so a POST there falls through to 404 — answering one with a
@@ -296,6 +342,37 @@ async fn handle(
         | Route::NotFound
         | Route::Login
         | Route::Asset(_) => json(StatusCode::NOT_FOUND, r#"{"error":"not found"}"#),
+    }
+}
+
+/// The HTTP transport for a qualified id, if it names another machine.
+fn remote<'a>(settings: &'a Settings, qualified: &str) -> Option<&'a str> {
+    let (peer, _) = settings.peers.route(qualified).ok()?;
+    match peer.transport() {
+        None => None,
+        Some(Transport::Http(url)) => Some(url),
+    }
+}
+
+async fn forward(
+    settings: &Settings,
+    base: &str,
+    method: &Method,
+    uri: &Uri,
+    body: &[u8],
+) -> Response {
+    let path = uri
+        .path_and_query()
+        .map(|value| value.as_str())
+        .unwrap_or_else(|| uri.path());
+    match crate::peers::forward(base, &settings.token, method.as_str(), path, body).await {
+        Ok(answer) => build(
+            StatusCode::from_u16(answer.status).unwrap_or(StatusCode::BAD_GATEWAY),
+            "application/json",
+            Body::from(answer.body),
+            |response| response,
+        ),
+        Err(why) => refused(StatusCode::BAD_GATEWAY, &format!("peer unreachable: {why}")),
     }
 }
 
@@ -1227,9 +1304,240 @@ impl Query {
 
 #[cfg(test)]
 mod tests {
-    use super::{event_stream, streaming};
-    use axum::http::header;
+    use super::{App, event_stream, handle, streaming};
+    use axum::body::Body;
+    use axum::extract::State;
+    use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+    use std::sync::Arc;
     use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn peer_settings(base: &str) -> Arc<crate::config::Settings> {
+        Arc::new(
+            crate::config::Settings::resolve(
+                &[],
+                |name| match name {
+                    "NAME" => Some("hub".into()),
+                    "PEERS" => Some(format!("spoke={base}")),
+                    _ => None,
+                },
+                "shared-secret".into(),
+                None,
+                crate::cliban::Cliban::new("/nonexistent/cliban".into()),
+                Arc::new(crate::dictate::Voice::new(
+                    ayeaye_core::model::settings::ModelSettings::resolve(|_| None, "")
+                        .expect("defaults resolve"),
+                    ayeaye_core::cleanup::Policy::default(),
+                    "nonexistent-converter".into(),
+                    crate::swap::Swap::at("127.0.0.1:1").expect("valid unused address"),
+                )),
+            )
+            .expect("test settings resolve"),
+        )
+    }
+
+    fn authenticated_headers() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8911"));
+        headers.insert(
+            ayeaye_core::http::auth::TOKEN_HEADER,
+            HeaderValue::from_static("shared-secret"),
+        );
+        headers
+    }
+
+    #[tokio::test]
+    async fn remote_api_requests_are_forwarded_and_their_answers_relayed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake spoke");
+        let address = listener.local_addr().expect("fake spoke address");
+        let requests = [
+            (Method::GET, "/api/pane?id=spoke%2F%257", ""),
+            (
+                Method::POST,
+                "/api/resize",
+                r#"{"pane":"spoke/%7","cols":80,"rows":24}"#,
+            ),
+            (Method::GET, "/api/prompt?pane=spoke%2F%257", ""),
+            (
+                Method::POST,
+                "/api/answer",
+                r#"{"pane":"spoke/%7","answer":"yes"}"#,
+            ),
+            (
+                Method::POST,
+                "/api/send?trace=one%20two",
+                r#"{"pane":"spoke/%7","text":"hello"}"#,
+            ),
+            (Method::POST, "/api/kill", r#"{"pane":"spoke/%7"}"#),
+        ];
+        let spoke = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for _ in 0..6 {
+                let (mut stream, _) = listener.accept().await.expect("hub connects");
+                let mut request = Vec::new();
+                loop {
+                    let mut part = [0; 512];
+                    let read = stream.read(&mut part).await.expect("read request");
+                    assert_ne!(read, 0, "complete request arrives");
+                    request.extend_from_slice(&part[..read]);
+                    let Some(headers_end) = request.windows(4).position(|part| part == b"\r\n\r\n")
+                    else {
+                        continue;
+                    };
+                    let headers = String::from_utf8_lossy(&request[..headers_end]);
+                    let length = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length: ")
+                                .and_then(|value| value.parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= headers_end + 4 + length {
+                        break;
+                    }
+                }
+                requests.push(request);
+                stream
+                    .write_all(b"HTTP/1.1 418 Teapot\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"from\":\"spoke\"}")
+                    .await
+                    .expect("answer hub");
+            }
+            requests
+        });
+        let settings = peer_settings(&format!("http://{address}/"));
+        for (method, path, body) in &requests {
+            let response = handle(
+                State(App::over(Arc::clone(&settings))),
+                method.clone(),
+                path.parse().expect("valid URI"),
+                authenticated_headers(),
+                Body::from(*body),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::IM_A_TEAPOT, "{path}");
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), 1024)
+                    .await
+                    .unwrap(),
+                r#"{"from":"spoke"}"#,
+                "{path}"
+            );
+        }
+        for (request, (method, path, body)) in spoke
+            .await
+            .expect("fake spoke finishes")
+            .into_iter()
+            .zip(requests)
+        {
+            let request = String::from_utf8(request).expect("request is HTTP text");
+            assert!(request.starts_with(&format!("{method} {path} HTTP/1.1\r\n")));
+            assert!(request.contains("\r\nX-Voice-Token: shared-secret\r\n"));
+            assert!(request.ends_with(body));
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_resize_keeps_the_resize_body_limit() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake spoke");
+        let address = listener.local_addr().expect("fake spoke address");
+        let mut spoke = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("hub connects");
+            let mut request = Vec::new();
+            loop {
+                let mut part = [0; 4096];
+                let read = stream.read(&mut part).await.expect("read request");
+                request.extend_from_slice(&part[..read]);
+                let Some(headers_end) = request.windows(4).position(|part| part == b"\r\n\r\n")
+                else {
+                    continue;
+                };
+                let length = String::from_utf8_lossy(&request[..headers_end])
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Content-Length: "))
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap();
+                if request.len() >= headers_end + 4 + length {
+                    break;
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 418 Teapot\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .expect("answer hub");
+        });
+        let settings = peer_settings(&format!("http://{address}/"));
+        let body = format!(
+            r#"{{"pane":"spoke/%7","padding":"{}"}}"#,
+            "x".repeat(super::MAX_RESIZE_BODY)
+        );
+        let response = handle(
+            State(App::over(settings)),
+            Method::POST,
+            "/api/resize".parse().unwrap(),
+            authenticated_headers(),
+            Body::from(body),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap(),
+            r#"{"error":"bad json"}"#
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut spoke)
+                .await
+                .is_err()
+        );
+        spoke.abort();
+    }
+
+    #[tokio::test]
+    async fn remote_reads_keep_their_get_and_head_methods() {
+        let settings = peer_settings("http://127.0.0.1:0");
+        for path in ["/api/pane?id=spoke%2F%257", "/api/prompt?pane=spoke%2F%257"] {
+            let response = handle(
+                State(App::over(Arc::clone(&settings))),
+                Method::POST,
+                path.parse().unwrap(),
+                authenticated_headers(),
+                Body::empty(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unreachable_remote_api_returns_an_explained_bad_gateway() {
+        // Port zero cannot be a TCP destination, so no parallel test can take it.
+        let settings = peer_settings("http://127.0.0.1:0");
+        let response = handle(
+            State(App::over(settings)),
+            Method::GET,
+            Uri::from_static("/api/pane?id=spoke%2F%257"),
+            authenticated_headers(),
+            Body::empty(),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .expect("read error body");
+        let body = String::from_utf8(body.to_vec()).expect("JSON is text");
+        let reason = body
+            .strip_prefix(r#"{"error":"peer unreachable: "#)
+            .and_then(|body| body.strip_suffix(r#""}"#))
+            .expect("explicit peer-unreachable error");
+        assert!(!reason.is_empty(), "the gateway failure says why");
+    }
 
     // AYEAYE-46 — the spec's "no content length", held as a fact about the
     // response rather than hoped about the wire: the body is a stream whose
