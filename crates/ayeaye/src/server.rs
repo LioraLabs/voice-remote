@@ -917,6 +917,14 @@ async fn desk_gate_for_answer(settings: &Settings, pane: &Pane) -> Option<Respon
 /// question — so `Screen::NoPrompt` proceeds here where it refuses in
 /// `/api/answer`. That asymmetry is the one difference between the two
 /// gates and is intentional rather than an oversight to reconcile.
+///
+/// `Verdict::Confirm` is the one case this gate refuses that `NoPrompt`
+/// does not: a confirm-class prompt on the fresh capture is exactly the
+/// screen the client's own confirm read-back cycle exists to handle as an
+/// answer, not as a place to type dictated text. A raw send arriving here
+/// anyway means the client acted on a snapshot that predates the prompt —
+/// the read-back never happened — and typing into a confirm prompt with no
+/// read-back is precisely what the confirm tier was built to prevent.
 async fn desk_gate_for_send(settings: &Settings, pane: &Pane) -> Option<Response> {
     match screen_of(settings, pane).await {
         Screen::Unreadable => Some(refused(
@@ -927,7 +935,11 @@ async fn desk_gate_for_send(settings: &Settings, pane: &Pane) -> Option<Response
             StatusCode::FORBIDDEN,
             "desk-only: this prompt cannot be answered by voice",
         )),
-        Screen::NoPrompt | Screen::Prompt(Verdict::Voice | Verdict::Confirm) => None,
+        Screen::Prompt(Verdict::Confirm) => Some(refused(
+            StatusCode::FORBIDDEN,
+            "confirm-first: a confirmation prompt is on screen and nothing was typed, answer it first",
+        )),
+        Screen::NoPrompt | Screen::Prompt(Verdict::Voice) => None,
     }
 }
 

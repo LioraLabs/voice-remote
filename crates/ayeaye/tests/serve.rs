@@ -2818,6 +2818,11 @@ const DESK_PROMPT: &str = "Bash command rm -rf build/ Do you want to proceed?\n 
 /// read-only markers, and nothing here is destructive.
 const VOICE_PROMPT: &str = "Bash command cargo test -p ayeaye Do you want to proceed?\n 1. Yes\n 2. No\n Enter to select . Esc to cancel\n";
 
+/// A permission prompt classified `confirm`: an ordinary working-tree write
+/// (`git commit`) that `ayeaye_core::risk::classify` puts in its confirm
+/// bin, same table entry as its own unit tests.
+const CONFIRM_PROMPT: &str = "Bash command git commit -m \"update readme\" Do you want to proceed?\n 1. Yes\n 2. No\n Enter to select . Esc to cancel\n";
+
 /// Paint a permission prompt into a pane and wait for it to settle: numbered
 /// options and a confirm/escape hint, the shape `prompt::read` needs to see
 /// anything there at all.
@@ -3087,6 +3092,41 @@ async fn a_voice_send_to_a_desk_prompt_is_refused_and_types_nothing() {
     assert_eq!(refusal.status, 403, "{}", refusal.body_text());
     assert!(
         refusal.body_text().contains("desk-only"),
+        "{}",
+        refusal.body_text()
+    );
+
+    let bare = pane.split_once('/').expect("a qualified id").1;
+    assert!(
+        !tmux.captured(bare).contains("hello"),
+        "text reached the pane anyway: {:?}",
+        tmux.captured(bare)
+    );
+}
+
+// The staleness window this closes: the client's own poll snapshot can
+// predate a confirm prompt appearing, so it routes the utterance to
+// `/api/send` instead of the answer grammar. The server's own fresh capture
+// is the backstop — it refuses before typing rather than trusting a snapshot
+// that may already be stale.
+#[tokio::test]
+async fn a_voice_send_to_a_confirm_prompt_is_refused_and_types_nothing() {
+    let Some((tmux, server, pane)) = server_on_its_own_tmux("voice-send-confirm", "cat").await
+    else {
+        eprintln!("skipped: no tmux on this machine");
+        return;
+    };
+    painted(&tmux, &pane, CONFIRM_PROMPT).await;
+
+    let refusal = server
+        .write(
+            "/api/send",
+            &format!(r#"{{"pane":"{pane}","text":"hello","origin":"voice"}}"#),
+        )
+        .await;
+    assert_eq!(refusal.status, 403, "{}", refusal.body_text());
+    assert!(
+        refusal.body_text().contains("confirm-first"),
         "{}",
         refusal.body_text()
     );
