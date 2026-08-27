@@ -186,12 +186,17 @@ async fn handle(
     let mut body = body;
     let query_pane = match (route, &method) {
         (Route::Pane, &Method::GET | &Method::HEAD) => query.id.as_deref(),
-        (Route::Prompt, &Method::GET | &Method::HEAD) => query.pane.as_deref(),
+        (Route::Prompt, &Method::GET | &Method::HEAD) | (Route::Stream, &Method::GET) => {
+            query.pane.as_deref()
+        }
         _ => None,
     };
     if let Some(qualified) = query_pane
         && let Some(base) = remote(&settings, qualified)
     {
+        if route == Route::Stream {
+            return forward_stream(&settings, base, &method, &uri).await;
+        }
         return forward(&settings, base, &method, &uri, &[]).await;
     }
     if matches!(
@@ -372,6 +377,29 @@ async fn forward(
             Body::from(answer.body),
             |response| response,
         ),
+        Err(why) => refused(StatusCode::BAD_GATEWAY, &format!("peer unreachable: {why}")),
+    }
+}
+
+async fn forward_stream(settings: &Settings, base: &str, method: &Method, uri: &Uri) -> Response {
+    let path = uri
+        .path_and_query()
+        .map(|value| value.as_str())
+        .unwrap_or_else(|| uri.path());
+    match crate::peers::stream(base, &settings.token, method.as_str(), path).await {
+        Ok(answer) => {
+            let mut response = Response::builder()
+                .status(StatusCode::from_u16(answer.status).unwrap_or(StatusCode::BAD_GATEWAY));
+            if let Some(value) = answer.content_type {
+                response = response.header(header::CONTENT_TYPE, value);
+            }
+            if let Some(value) = answer.accel_buffering {
+                response = response.header("x-accel-buffering", value);
+            }
+            response
+                .body(Body::from_stream(answer.body))
+                .expect("peer response headers were parsed by http")
+        }
         Err(why) => refused(StatusCode::BAD_GATEWAY, &format!("peer unreachable: {why}")),
     }
 }
@@ -1437,6 +1465,97 @@ mod tests {
             assert!(request.contains("\r\nX-Voice-Token: shared-secret\r\n"));
             assert!(request.ends_with(body));
         }
+    }
+
+    #[tokio::test]
+    async fn remote_stream_reaches_the_phone_live_and_owns_the_spoke_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake spoke");
+        let address = listener.local_addr().expect("fake spoke address");
+        let (continue_tx, continue_rx) = tokio::sync::oneshot::channel();
+        let spoke = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("hub connects");
+            let mut request = [0; 1024];
+            let read = stream.read(&mut request).await.expect("read request");
+            assert!(
+                String::from_utf8_lossy(&request[..read])
+                    .starts_with("GET /api/stream?pane=spoke%2F%257 HTTP/1.1\r\n")
+            );
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Accel-Buffering: no\r\nTransfer-Encoding: chunked\r\n\r\nD;event=first\r")
+                .await
+                .expect("first chunk prefix");
+            stream
+                .write_all(b"\ndata: first\n\n\r\n")
+                .await
+                .expect("first event");
+            continue_rx.await.expect("phone consumed first event");
+            stream
+                .write_all(b"E\r\ndata: second\n\n\r\n0\r\nTrace: complete\r\n\r\n")
+                .await
+                .expect("second event");
+        });
+        let settings = peer_settings(&format!("http://{address}/"));
+        let response = handle(
+            State(App::over(settings)),
+            Method::GET,
+            "/api/stream?pane=spoke%2F%257".parse().unwrap(),
+            authenticated_headers(),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/event-stream"
+        );
+        assert_eq!(response.headers()["x-accel-buffering"], "no");
+        assert!(response.headers().get(header::CONTENT_LENGTH).is_none());
+
+        use axum::body::HttpBody as _;
+        let mut body = response.into_body();
+        let mut first = Vec::new();
+        while first.len() < b"data: first\n\n".len() {
+            first.extend_from_slice(
+                &std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx))
+                    .await
+                    .expect("first frame")
+                    .expect("read first frame")
+                    .into_data()
+                    .expect("data frame"),
+            );
+        }
+        assert_eq!(first, b"data: first\n\n");
+        continue_tx.send(()).unwrap();
+        let rest = axum::body::to_bytes(body, 1024).await.expect("spoke EOF");
+        assert_eq!(rest, "data: second\n\n");
+        spoke.await.expect("spoke finished");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let disconnected = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request).await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+                .await
+                .unwrap();
+            assert_eq!(stream.read(&mut request).await.unwrap(), 0);
+        });
+        let response = handle(
+            State(App::over(peer_settings(&format!("http://{address}/")))),
+            Method::GET,
+            "/api/stream?pane=spoke%2F%257".parse().unwrap(),
+            authenticated_headers(),
+            Body::empty(),
+        )
+        .await;
+        drop(response);
+        tokio::time::timeout(Duration::from_secs(1), disconnected)
+            .await
+            .expect("dropping downstream closes upstream")
+            .unwrap();
     }
 
     #[tokio::test]
