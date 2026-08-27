@@ -230,6 +230,9 @@ async fn handle(
         Route::Overview if method == Method::GET || method == Method::HEAD => {
             json_owned(StatusCode::OK, crate::overview::body(&settings).await)
         }
+        // Like the transcript stream, this is GET only: a HEAD on a body that
+        // never ends would promise a lengthless response that cannot finish.
+        Route::Events if method == Method::GET => events(settings),
         Route::Send if method == Method::POST => send(&settings, body).await,
         Route::Api if method == Method::POST => push_write(&app, uri.path(), body).await,
         // GET only, no HEAD: every other read answers HEAD from its GET
@@ -288,6 +291,7 @@ async fn handle(
         | Route::FilesResolve
         | Route::FilesPreview
         | Route::Stream
+        | Route::Events
         | Route::Api
         | Route::NotFound
         | Route::Login
@@ -712,6 +716,18 @@ async fn stream(settings: &Settings, query: &Query) -> Response {
 /// is unknown by construction, which is what keeps hyper from ever writing
 /// one: the stream ends when the connection does.
 fn streaming(frames: crate::transcript::Frames) -> Response {
+    event_stream(frames)
+}
+
+/// The overview as server-sent snapshots, with the same transport properties
+/// as a transcript stream.
+fn events(settings: Arc<Settings>) -> Response {
+    event_stream(crate::overview::frames(settings))
+}
+
+fn event_stream(
+    frames: impl futures_core::Stream<Item = Result<String, std::convert::Infallible>> + Send + 'static,
+) -> Response {
     build(
         StatusCode::OK,
         "text/event-stream",
@@ -1211,7 +1227,7 @@ impl Query {
 
 #[cfg(test)]
 mod tests {
-    use super::streaming;
+    use super::{event_stream, streaming};
     use axum::http::header;
     use std::time::Duration;
 
@@ -1259,6 +1275,46 @@ mod tests {
         assert!(
             response.body().size_hint().exact().is_none(),
             "an exact size hint is what hyper would turn into a Content-Length"
+        );
+    }
+
+    // AYEAYE-103 — the overview channel uses the same unbuffered, lengthless
+    // response, and Axum's public body seam preserves its snapshot frame.
+    #[tokio::test]
+    async fn the_overview_event_stream_is_an_event_stream_with_no_length() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        sender
+            .send(
+                "event: snapshot\ndata: {\"host\":\"desktop\",\"panes\":[],\"voice\":false}\n\n"
+                    .to_string(),
+            )
+            .await
+            .expect("the frame fits");
+        drop(sender);
+        let response = event_stream(crate::overview::test_frames(receiver));
+        assert_eq!(response.status(), super::StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .expect("a content type"),
+            "text/event-stream"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("x-accel-buffering")
+                .expect("the proxy must not buffer a stream"),
+            "no"
+        );
+        assert!(response.headers().get(header::CONTENT_LENGTH).is_none());
+        use axum::body::HttpBody as _;
+        assert!(response.body().size_hint().exact().is_none());
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 1_024)
+                .await
+                .expect("the in-memory frame is readable"),
+            "event: snapshot\ndata: {\"host\":\"desktop\",\"panes\":[],\"voice\":false}\n\n"
         );
     }
 }

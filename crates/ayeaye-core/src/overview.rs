@@ -113,6 +113,22 @@ pub fn body(host: &HostName, cards: &[Card], voice: bool, failed: Option<&str>) 
     body
 }
 
+/// Frame the opening overview snapshot.
+pub fn snapshot_event(body: &str) -> String {
+    format!("event: snapshot\ndata: {body}\n\n")
+}
+
+/// Frame the next overview result, retaining a changed snapshot for later
+/// comparisons and keeping an unchanged stream alive with a heartbeat.
+pub fn next_event(previous: &mut String, next: String) -> String {
+    if next == *previous {
+        crate::transcript::PING.to_string()
+    } else {
+        *previous = next;
+        snapshot_event(previous)
+    }
+}
+
 /// One card, in the daemon's field order: the pane's own fields first, then
 /// what is known about it, `null` where nothing is.
 fn card_object(card: &Card) -> String {
@@ -153,7 +169,7 @@ fn named(value: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Card, body, order};
+    use super::{Card, body, next_event, order, snapshot_event};
     use crate::peer::{HostName, PaneId};
     use crate::prompt::{Choice, Prompt};
     use crate::session::Kind;
@@ -351,6 +367,27 @@ mod tests {
         assert_eq!(
             body(&host(), &[], false, Some("no tmux on PATH")),
             r#"{"host":"desktop","panes":[],"voice":false,"error":"no tmux on PATH"}"#
+        );
+    }
+
+    #[test]
+    fn overview_events_snapshot_changes_and_heartbeat_when_quiet() {
+        let mut previous = r#"{"host":"desktop","panes":[],"voice":false}"#.to_string();
+        assert_eq!(
+            snapshot_event(&previous),
+            "event: snapshot\ndata: {\"host\":\"desktop\",\"panes\":[],\"voice\":false}\n\n"
+        );
+        assert_eq!(
+            next_event(
+                &mut previous,
+                r#"{"host":"desktop","panes":[{"id":"desktop/%1"}],"voice":false}"#.to_string()
+            ),
+            "event: snapshot\ndata: {\"host\":\"desktop\",\"panes\":[{\"id\":\"desktop/%1\"}],\"voice\":false}\n\n"
+        );
+        let unchanged = previous.clone();
+        assert_eq!(
+            next_event(&mut previous, unchanged),
+            crate::transcript::PING
         );
     }
 }

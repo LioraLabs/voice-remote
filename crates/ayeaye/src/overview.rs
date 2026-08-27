@@ -8,8 +8,14 @@
 //! daemon's own cost per poll, and `Agents::behind` was put on the blocking
 //! pool in advance of exactly this caller.
 
+use std::future::Future;
 use std::io::Read;
-use std::time::SystemTime;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, SystemTime};
+
+use tokio::sync::mpsc;
 
 use ayeaye_core::overview::{self, Card};
 use ayeaye_core::prompt;
@@ -19,6 +25,12 @@ use ayeaye_core::tmux::Pane;
 
 use crate::config::Settings;
 use crate::tmux::Trouble;
+
+/// How often the overview stream takes a fresh snapshot.
+pub const POLL: Duration = Duration::from_secs(1);
+
+/// At most this many snapshots wait for a client that has stopped reading.
+const IN_FLIGHT: usize = 16;
 
 /// The `/api/overview` body.
 ///
@@ -39,6 +51,84 @@ pub async fn body(settings: &Settings) -> String {
             eprintln!("ayeaye: {trouble}");
             overview::body(here, &[], voice, Some(&trouble.to_string()))
         }
+    }
+}
+
+/// The overview's snapshots, followed by changed snapshots and heartbeats.
+///
+/// Each data frame is exactly [`body`]'s JSON rather than a second shape for
+/// the same cards. The bounded channel is also the disconnect story: dropping
+/// the response drops its receiver, and the next poll ends this task.
+pub fn frames(settings: Arc<Settings>) -> Frames {
+    let (sender, receiver) = mpsc::channel(IN_FLIGHT);
+    tokio::spawn(event_tail(
+        move || {
+            let settings = Arc::clone(&settings);
+            async move { body(&settings).await }
+        },
+        POLL,
+        None,
+        sender,
+    ));
+    Frames(receiver)
+}
+
+/// The stream `Body::from_stream` is handed: snapshot frames until disconnect.
+pub struct Frames(mpsc::Receiver<String>);
+
+impl futures_core::Stream for Frames {
+    type Item = Result<String, std::convert::Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx).map(|frame| frame.map(Ok))
+    }
+}
+
+impl Frames {
+    /// The next frame, for a direct producer test.
+    pub async fn next(&mut self) -> Option<String> {
+        self.0.recv().await
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_frames(receiver: mpsc::Receiver<String>) -> Frames {
+    Frames(receiver)
+}
+
+/// Poll snapshots and send only changes after the first one.
+async fn event_tail<F, Fut>(
+    mut snapshot: F,
+    poll: Duration,
+    stop_after: Option<u32>,
+    sender: mpsc::Sender<String>,
+) where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = String>,
+{
+    let mut previous = snapshot().await;
+    if sender
+        .send(overview::snapshot_event(&previous))
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    let mut polls = 0;
+    while stop_after.is_none_or(|limit| polls < limit) {
+        if sender.is_closed() {
+            return;
+        }
+        tokio::time::sleep(poll).await;
+        if sender.is_closed() {
+            return;
+        }
+        let frame = overview::next_event(&mut previous, snapshot().await);
+        if sender.send(frame).await.is_err() {
+            return;
+        }
+        polls += 1;
     }
 }
 
@@ -142,11 +232,15 @@ fn now() -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::tail;
+    use super::{Frames, event_tail, tail};
     use ayeaye_core::session::Kind;
     use ayeaye_core::session::status::{State, Status, classify};
+    use ayeaye_core::transcript::PING;
+    use std::collections::VecDeque;
     use std::fs;
     use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     /// A transcript of one's own, cleaned up on drop.
     struct Scratch(PathBuf);
@@ -243,5 +337,71 @@ mod tests {
             State::Waiting,
             "the launch is out of the horizon"
         );
+    }
+
+    async fn next(frames: &mut Frames, waiting_for: &str) -> String {
+        tokio::time::timeout(Duration::from_secs(10), frames.next())
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {waiting_for}"))
+            .unwrap_or_else(|| panic!("the stream ended waiting for {waiting_for}"))
+    }
+
+    // AYEAYE-103 — one payload shape: a snapshot event's data is the overview
+    // body itself. A changed pane or prompt becomes the next snapshot within a
+    // poll; silence becomes a comment heartbeat.
+    #[tokio::test]
+    async fn snapshots_change_and_quiet_intervals_heartbeat() {
+        let snapshots = Arc::new(Mutex::new(VecDeque::from([
+            r#"{"host":"desktop","panes":[],"voice":false}"#.to_string(),
+            r#"{"host":"desktop","panes":[{"id":"desktop/%1"}],"voice":false}"#.to_string(),
+            r#"{"host":"desktop","panes":[{"id":"desktop/%1"}],"voice":false}"#.to_string(),
+        ])));
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let task = tokio::spawn(event_tail(
+            move || {
+                std::future::ready(
+                    snapshots
+                        .lock()
+                        .unwrap_or_else(|held| held.into_inner())
+                        .pop_front()
+                        .expect("a snapshot for every poll"),
+                )
+            },
+            Duration::from_millis(1),
+            Some(2),
+            sender,
+        ));
+        let mut frames = Frames(receiver);
+
+        assert_eq!(
+            next(&mut frames, "the initial snapshot").await,
+            "event: snapshot\ndata: {\"host\":\"desktop\",\"panes\":[],\"voice\":false}\n\n"
+        );
+        assert_eq!(
+            next(&mut frames, "the changed snapshot").await,
+            "event: snapshot\ndata: {\"host\":\"desktop\",\"panes\":[{\"id\":\"desktop/%1\"}],\"voice\":false}\n\n"
+        );
+        assert_eq!(next(&mut frames, "the heartbeat").await, PING);
+        assert_eq!(frames.next().await, None, "the test tail stopped");
+        task.await.expect("the tail did not panic");
+    }
+
+    // AYEAYE-103 — dropping the response body closes the receiver; the next
+    // poll observes it and the producer returns instead of polling forever.
+    #[tokio::test]
+    async fn a_disconnected_client_ends_the_overview_tail() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let task = tokio::spawn(event_tail(
+            || std::future::ready(r#"{"host":"desktop","panes":[],"voice":false}"#.to_string()),
+            Duration::from_millis(1),
+            None,
+            sender,
+        ));
+        assert!(receiver.recv().await.is_some(), "the snapshot arrived");
+        drop(receiver);
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the disconnected tail must end")
+            .expect("the tail returns without panicking");
     }
 }
