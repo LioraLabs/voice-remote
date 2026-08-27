@@ -346,6 +346,8 @@
   #newbtn:active{border-color:var(--green);color:var(--green)}
   #picker{display:none}
   #picker.show{display:block}
+  #phost{width:100%;margin-bottom:8px;padding:11px 12px;border:1px solid var(--line2);
+         border-radius:var(--r-s);background:var(--panel);color:var(--fg)}
   #pq{
     width:100%;min-height:44px;padding:10px 14px;margin:8px 0 10px;
     border:1px solid var(--line2);border-radius:var(--r-m);
@@ -506,6 +508,8 @@
 <div id="ov">
   <button id="newbtn">+ new agent</button>
   <div id="picker">
+    <label for="phost" class="host-title">machine</label>
+    <select id="phost"></select>
     <input id="pq" placeholder="project directory…" aria-label="filter project directories" autocomplete="off" spellcheck="false">
     <div id="agents">
       <button data-a="claude" class="sel">claude</button>
@@ -566,7 +570,8 @@
 
 <script>
 const $ = s => document.querySelector(s);
-let panes = [], sel = null, rec = null, chunks = [], busy = false, pollTimer = null;
+let panes = [], sel = null, rec = null, chunks = [], busy = false, pollTimer = null,
+    overviewHost = '', overviewHosts = [];
 
 let msgT = null;
 function msg(t, err){
@@ -1257,6 +1262,15 @@ async function loadOverview(){
   if(!d || !Array.isArray(d.panes)) return;
   if('voice' in d) setVoice(d.voice);
   const hosts = d.hosts || [{host:d.host}];
+  overviewHost = d.host;
+  overviewHosts = hosts.map(h=>h.host);
+  const pickerHost = $('#phost'), selectedHost = pickerHost.value || overviewHost;
+  pickerHost.replaceChildren(...overviewHosts.map(host=>{
+    const option = document.createElement('option');
+    option.value = host; option.textContent = host === overviewHost ? host + ' (this machine)' : host;
+    return option;
+  }));
+  pickerHost.value = overviewHosts.find(host=>sameHost(host, selectedHost)) || overviewHost;
   const errors = hosts.filter(h=>h.error).map(h=>h.host + ': ' + h.error).join('; ');
   if($('#ovstatus').textContent !== errors) $('#ovstatus').textContent = errors;
   const box = $('#ovlist'); box.innerHTML = '';
@@ -1489,7 +1503,8 @@ async function loadProjects(){
   const q = $('#pq').value.trim();
   const seq = ++pqSeq;
   let d;
-  try{ d = await (await fetch('/api/projects?q='+encodeURIComponent(q))).json(); }
+  const host = $('#phost').value || overviewHost;
+  try{ d = await (await fetch('/api/projects?q='+encodeURIComponent(q)+'&host='+encodeURIComponent(host))).json(); }
   catch(e){ return; }
   if(seq !== pqSeq) return;
   // The server dropped this search for a newer one. Its empty list is not an
@@ -1516,13 +1531,15 @@ async function spawn(p){
   try{
     const r = await fetch('/api/spawn', {method:'POST',
       headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({dir:p.dir, agent})});
+      body: JSON.stringify({dir:p.dir, agent, host:$('#phost').value || overviewHost})});
     const d = await r.json();
     if(d.error) return msg(d.error, true);
     msg(`${agent} started · new ${d.created} in ${d.session}`);
     togglePicker(false);
-    sel = d.pane;
-    await loadPanes(); syncTarget(); loadOut();
+    await loadPanes();
+    // A spoke's merged snapshot can lag its successful spawn response. Pick
+    // the returned pane after refreshing so that lag cannot clear it.
+    sel = d.pane; syncTarget(); loadOut();
     // A fresh agent has no transcript yet, so start on the terminal and let
     // the transcript button enable itself once there is something to show.
     await loadSession(); setMode('term');
@@ -1541,6 +1558,7 @@ $('#pq').addEventListener('input', ()=>{
   clearTimeout(window._pqT);
   window._pqT = setTimeout(loadProjects, 150);   // debounce typing on a phone
 });
+$('#phost').addEventListener('change', loadProjects);
 document.querySelectorAll('#agents button').forEach(b=>{
   b.onclick = ()=>{
     agent = b.dataset.a;

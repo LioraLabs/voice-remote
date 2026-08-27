@@ -205,6 +205,16 @@ async fn handle(
     // the qualified id: it owns that id and is the only layer allowed to
     // validate membership or turn it into a tmux target.
     let mut body = body;
+    if route == Route::Api && method == Method::GET && uri.path() == "/api/projects" {
+        if let Some(host) = query.host.as_deref() {
+            let Some(peer) = settings.peers.get(host) else {
+                return json(StatusCode::BAD_REQUEST, r#"{"error":"unknown host"}"#);
+            };
+            if let Some(Transport::Http(base)) = peer.transport() {
+                return forward(&settings, base, &method, &uri, &[]).await;
+            }
+        }
+    }
     let query_pane = match (route, &method) {
         (Route::Pane, &Method::GET | &Method::HEAD) => query.id.as_deref(),
         (Route::Prompt, &Method::GET | &Method::HEAD) | (Route::Stream, &Method::GET) => {
@@ -226,7 +236,12 @@ async fn handle(
     }
     if matches!(
         route,
-        Route::Resize | Route::Answer | Route::Send | Route::Kill | Route::FilesResolve
+        Route::Resize
+            | Route::Answer
+            | Route::Send
+            | Route::Spawn
+            | Route::Kill
+            | Route::FilesResolve
     ) && method == Method::POST
     {
         let limit = if route == Route::Resize {
@@ -247,11 +262,22 @@ async fn handle(
         }
         let qualified = parsed.ok().and_then(|value| {
             value
-                .get("pane")
+                .get(if route == Route::Spawn {
+                    "host"
+                } else {
+                    "pane"
+                })
                 .and_then(json::Value::text)
                 .map(str::to_owned)
         });
-        if let Some(base) = qualified.as_deref().and_then(|id| remote(&settings, id)) {
+        let destination = qualified.as_deref().and_then(|name| {
+            if route == Route::Spawn {
+                remote_host(&settings, name)
+            } else {
+                remote(&settings, name)
+            }
+        });
+        if let Some(base) = destination {
             return forward(&settings, base, &method, &uri, &bytes).await;
         }
         body = Body::from(bytes);
@@ -386,6 +412,13 @@ fn remote<'a>(settings: &'a Settings, qualified: &str) -> Option<&'a str> {
     match peer.transport() {
         None => None,
         Some(Transport::Http(url)) => Some(url),
+    }
+}
+
+fn remote_host<'a>(settings: &'a Settings, host: &str) -> Option<&'a str> {
+    match settings.peers.get(host)?.transport() {
+        Some(Transport::Http(url)) => Some(url),
+        None => None,
     }
 }
 
@@ -1353,6 +1386,8 @@ struct Query {
     pane: Option<String>,
     /// The picker's search term.
     q: Option<String>,
+    /// The machine whose project picker or spawn endpoint is wanted.
+    host: Option<String>,
     /// The container the clip is in, as the recorder named it.
     ext: Option<String>,
     /// The tracked path a preview is about.
@@ -1373,6 +1408,7 @@ impl Query {
             sh: None,
             pane: None,
             q: None,
+            host: None,
             ext: None,
             path: None,
             line: None,
@@ -1393,6 +1429,7 @@ impl Query {
                 "sh" if query.sh.is_none() => query.sh = Some(value.into_owned()),
                 "pane" if query.pane.is_none() => query.pane = Some(value.into_owned()),
                 "q" if query.q.is_none() => query.q = Some(value.into_owned()),
+                "host" if query.host.is_none() => query.host = Some(value.into_owned()),
                 "ext" if query.ext.is_none() => query.ext = Some(value.into_owned()),
                 "path" if query.path.is_none() => query.path = Some(value.into_owned()),
                 "line" if query.line.is_none() => query.line = Some(value.into_owned()),
@@ -1487,6 +1524,83 @@ if (JSON.stringify(groups) !== JSON.stringify([['Å/%1'], ['å/%2'], ['spoke/%3'
             .status()
             .expect("Node runs the shipped overview host grouping");
         assert!(status.success());
+    }
+
+    #[test]
+    fn browser_host_picker_and_remote_spawn_follow_shipped_state_transitions() {
+        let source = include_str!("../../../share/app.html");
+        let function = |start, end| {
+            let start = source.find(start).expect("shipped function starts");
+            let end = source[start..].find(end).expect("shipped function ends");
+            &source[start..start + end]
+        };
+        let same_host = function("function sameHost", "\n\nasync function loadOverview");
+        let overview = function("async function loadOverview", "\n\n// ---- swipe-to-kill");
+        let projects = function("async function loadProjects", "\n\nasync function spawn");
+        let spawn = function("async function spawn", "\n\nfunction togglePicker");
+        let harness = format!(
+            r#"let overviewHost='', overviewHosts=[], pqSeq=0, agent='codex', sel=null;
+let panes=[];
+const elements={{
+  phost: {{value:'', replaceChildren(...children){{this.children=children; this.value=children[0]?.value||'';}}}},
+  ovstatus: {{textContent:''}}, ovlist: {{innerHTML:'', appendChild(){{}}}},
+  pq: {{value:'aye'}}, plist: {{innerHTML:'', appendChild(){{}}}}
+}};
+const $ = id => elements[id.slice(1)];
+const document = {{createElement: tag => ({{tag, value:'', textContent:'', className:'',
+  dataset:{{}}, style:{{}}, classList:{{add(){{}},toggle(){{}}}}, setAttribute(){{}},
+  appendChild(){{}}, querySelector(){{return {{textContent:''}};}} }})}};
+let calls=[];
+const replies=[];
+const fetch = async (url, options) => {{ calls.push([url, options]); return {{status:200, json:async()=>replies.shift()}}; }};
+const esc=x=>x, msg=()=>{{}}, togglePicker=()=>{{}}, syncTarget=()=>calls.push(['target']),
+  loadOut=()=>calls.push(['out']), loadSession=async()=>calls.push(['session']),
+  setMode=mode=>calls.push(['mode',mode]);
+{same_host}
+{overview}
+{projects}
+{spawn}
+(async()=>{{
+  replies.push({{host:'hub', hosts:[{{host:'hub'}},{{host:'spoke'}}], panes:[]}});
+  await loadOverview();
+  if(elements.phost.value !== 'hub') throw new Error('picker did not default local');
+  elements.phost.value='spoke';
+  replies.push({{projects:[]}});
+  await loadProjects();
+  if(calls.at(-1)[0] !== '/api/projects?q=aye&host=spoke') throw new Error('project request not scoped');
+  replies.push({{pane:'spoke/%9', session:'work', created:'session'}});
+  loadPanes=async()=>{{ await new Promise(resolve=>setTimeout(resolve, 5)); sel=null; }};
+  await spawn({{dir:'/work', session:'work'}});
+  const request=JSON.parse(calls.find(call=>call[0]==='/api/spawn')[1].body);
+  if(request.host !== 'spoke' || sel !== 'spoke/%9') throw new Error('remote spawn selection lost');
+  if(!calls.some(call=>call[0]==='session') || !calls.some(call=>call[0]==='mode' && call[1]==='term'))
+    throw new Error('spawn did not open session');
+}})().catch(error=>{{console.error(error); process.exitCode=1;}});"#
+        );
+        let status = Command::new("node")
+            .args(["-e", &harness])
+            .status()
+            .expect("Node runs the shipped browser state transitions");
+        assert!(status.success());
+    }
+
+    #[tokio::test]
+    async fn unknown_project_host_is_refused() {
+        let response = handle(
+            State(App::over(peer_settings("http://127.0.0.1:1/"))),
+            Method::GET,
+            "/api/projects?host=missing".parse().unwrap(),
+            authenticated_headers(),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap(),
+            r#"{"error":"unknown host"}"#
+        );
     }
 
     #[tokio::test]
@@ -1652,6 +1766,7 @@ if (JSON.stringify(groups) !== JSON.stringify([['Å/%1'], ['å/%2'], ['spoke/%3'
             .expect("bind fake spoke");
         let address = listener.local_addr().expect("fake spoke address");
         let requests = [
+            (Method::GET, "/api/projects?q=aye&host=SPOKE", ""),
             (Method::GET, "/api/pane?id=spoke%2F%257", ""),
             (Method::GET, "/api/session?pane=spoke%2F%257", ""),
             (Method::GET, "/api/message?pane=spoke%2F%257&ref=0%3A0", ""),
@@ -1682,10 +1797,15 @@ if (JSON.stringify(groups) !== JSON.stringify([['Å/%1'], ['å/%2'], ['spoke/%3'
                 r#"{"pane":"spoke/%7","text":"hello"}"#,
             ),
             (Method::POST, "/api/kill", r#"{"pane":"spoke/%7"}"#),
+            (
+                Method::POST,
+                "/api/spawn",
+                r#"{"dir":"/work","agent":"codex","host":"SPOKE"}"#,
+            ),
         ];
         let spoke = tokio::spawn(async move {
             let mut requests = Vec::new();
-            for _ in 0..10 {
+            for _ in 0..12 {
                 let (mut stream, _) = listener.accept().await.expect("hub connects");
                 let mut request = Vec::new();
                 loop {
