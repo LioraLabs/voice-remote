@@ -1364,3 +1364,516 @@ fn car_mode_css_hides_reading_views_and_shows_the_required_copy() {
         "the capture target's viewport-unit sizing rules are missing or changed"
     );
 }
+
+// ---- dictated agent spawn ---------------------------------------------------
+// `carSpawn` and `carNewRec` are declared with `let` inside the eval'd car
+// block itself, not in the setup that surrounds it -- so unlike `sel`/`rec`/
+// `busy` (all declared in `dom_stub`'s setup, and directly readable/writable
+// from a test body) they are only reachable through the functions the block
+// exposes: `$('#carNew').onclick()` to enter or continue the flow, and
+// `carDictated(text)` standing in for what a finished capture would hand it,
+// exactly the way existing tests call `carSend` directly rather than driving
+// a real recording through `sendClip`.
+
+// A recording fetch stub shared by the spawn-flow tests below: `/api/projects`
+// serves whatever project list the test supplies, `/api/spawn` serves whatever
+// response the test supplies, and anything else fails the test loudly rather
+// than hanging.
+fn spawn_fetch_js(projects_json: &str, spawn_response_js: &str) -> String {
+    format!(
+        r#"
+const fetchCalls = [];
+const fetch = async (url, opts) => {{
+  fetchCalls.push({{url, opts}});
+  if(String(url).startsWith('/api/projects')) return {{ ok: true, status: 200, json: async () => ({projects_json}) }};
+  if(url === '/api/spawn') return {spawn_response_js};
+  throw new Error('unexpected fetch: ' + url);
+}};
+"#
+    )
+}
+
+// requirement 1: the representative utterance, against a projects list
+// containing the real ayeaye repo, ends -- after an affirmative reply -- in
+// exactly one POST to /api/spawn with the right dir, agent, and a prompt
+// that is the brief (words after the matched span, the one leading filler
+// and one leading connective trimmed, everything else kept verbatim). The
+// expected brief is written here as a literal, not produced by running the
+// parser.
+#[test]
+fn a_dictated_brief_resolves_and_spawns_with_the_right_dir_agent_and_prompt() {
+    let setup = format!(
+        "{}\n{}\n{}\n{}\n{}\nlet agent = 'claude';\n",
+        dom_stub(),
+        location_js("?car=1"),
+        storage_js(None),
+        timer_stub_js(),
+        spawn_fetch_js(
+            r#"{projects: [{dir: '/home/alex/dev/ayeaye', short: '~/dev/ayeaye', session: null, exists: true}]}"#,
+            r#"{ ok: true, status: 200, json: async () => ({pane: 'p1', session: 's1', created: 'window', agent: 'claude'}) }"#,
+        )
+    );
+    run(wrap(
+        &setup,
+        r#"
+await $('#carNew').onclick();
+await carDictated('start an agent on the ayeaye repo and have it look into the notification buffering');
+await carDictated('yes');
+const spawnCalls = fetchCalls.filter(c => c.url === '/api/spawn');
+if(spawnCalls.length !== 1) throw new Error('expected exactly one spawn POST, got ' + spawnCalls.length);
+const body = JSON.parse(spawnCalls[0].opts.body);
+if(body.dir !== '/home/alex/dev/ayeaye') throw new Error('wrong dir: ' + JSON.stringify(body));
+if(body.agent !== 'claude') throw new Error('wrong agent: ' + JSON.stringify(body));
+if(body.prompt !== 'have it look into the notification buffering')
+  throw new Error('wrong prompt: ' + JSON.stringify(body));
+"#,
+    ));
+}
+
+// requirement 2: lenient matching -- case and word-split ("Aye Aye" for
+// `ayeaye`) and a hyphenated basename split across two spoken words ("pi
+// scheduler" for `pi-scheduler`) both resolve to the right project.
+#[test]
+fn lenient_matching_finds_a_case_folded_and_a_hyphen_split_project_name() {
+    let setup = format!(
+        "{}\n{}\n{}\n{}\n{}\nlet agent = 'claude';\n",
+        dom_stub(),
+        location_js("?car=1"),
+        storage_js(None),
+        timer_stub_js(),
+        spawn_fetch_js(
+            r#"{projects: [
+              {dir: '/home/x/ayeaye', short: '~/x/ayeaye', session: null, exists: true},
+              {dir: '/home/x/pi-scheduler', short: '~/x/pi-scheduler', session: null, exists: true}
+            ]}"#,
+            r#"{ ok: true, status: 200, json: async () => ({pane: 'p1', session: 's1', created: 'window', agent: 'claude'}) }"#,
+        )
+    );
+    run(wrap(
+        &setup,
+        r#"
+await $('#carNew').onclick();
+await carDictated('Aye Aye look at the logs');
+await carDictated('yes');
+rec = null;   // the mic has fully stopped between the two dictations
+await $('#carNew').onclick();
+await carDictated('pi scheduler restart the worker');
+await carDictated('yes');
+const spawnCalls = fetchCalls.filter(c => c.url === '/api/spawn');
+if(spawnCalls.length !== 2) throw new Error('expected two spawn POSTs, got ' + spawnCalls.length);
+if(JSON.parse(spawnCalls[0].opts.body).dir !== '/home/x/ayeaye')
+  throw new Error('"Aye Aye" did not resolve to the ayeaye project: ' + spawnCalls[0].opts.body);
+if(JSON.parse(spawnCalls[1].opts.body).dir !== '/home/x/pi-scheduler')
+  throw new Error('"pi scheduler" did not resolve to the pi-scheduler project: ' + spawnCalls[1].opts.body);
+"#,
+    ));
+}
+
+// requirement 3: two rows that both match the same utterance ("foo" and
+// "foobar", both hit by "foo bar...") ask which one rather than guessing,
+// naming both candidates and posting nothing; a follow-up naming just one of
+// them resolves and reuses the brief kept from the first pass, unmodified,
+// in the eventual spawn POST.
+#[test]
+fn an_ambiguous_match_asks_and_a_followup_reuses_the_kept_brief() {
+    let setup = format!(
+        "{}\n{}\n{}\n{}\n{}\nlet agent = 'claude';\n",
+        dom_stub(),
+        location_js("?car=1"),
+        storage_js(None),
+        timer_stub_js(),
+        spawn_fetch_js(
+            r#"{projects: [
+              {dir: '/home/x/foo', short: '~/x/foo', session: null, exists: true},
+              {dir: '/home/y/foobar', short: '~/y/foobar', session: null, exists: true}
+            ]}"#,
+            r#"{ ok: true, status: 200, json: async () => ({pane: 'p1', session: 's1', created: 'window', agent: 'claude'}) }"#,
+        )
+    );
+    run(wrap(
+        &setup,
+        r#"
+await $('#carNew').onclick();
+await carDictated('foo bar do the migration');
+if(fetchCalls.some(c => c.url === '/api/spawn')) throw new Error('an ambiguous match must not spawn');
+const asked = spoken[spoken.length - 1];
+if(!asked.includes('~/x/foo') || !asked.includes('~/y/foobar'))
+  throw new Error('the ambiguity question did not name both candidates: ' + JSON.stringify(asked));
+await $('#carNew').onclick();
+await carDictated('foobar');
+await carDictated('yes');
+const spawnCalls = fetchCalls.filter(c => c.url === '/api/spawn');
+if(spawnCalls.length !== 1) throw new Error('expected exactly one spawn POST, got ' + spawnCalls.length);
+const body = JSON.parse(spawnCalls[0].opts.body);
+if(body.dir !== '/home/y/foobar') throw new Error('the followup did not resolve to foobar: ' + JSON.stringify(body));
+if(body.prompt !== 'foo bar do the migration')
+  throw new Error('the followup did not reuse the kept brief: ' + JSON.stringify(body));
+"#,
+    ));
+}
+
+// requirement 4: nothing in the utterance matches any project -- asked about
+// rather than guessed, offering the nearest candidates by name, and nothing
+// is posted to /api/spawn.
+#[test]
+fn an_unresolved_utterance_asks_offering_nearest_candidates_and_does_not_spawn() {
+    let setup = format!(
+        "{}\n{}\n{}\n{}\n{}\nlet agent = 'claude';\n",
+        dom_stub(),
+        location_js("?car=1"),
+        storage_js(None),
+        timer_stub_js(),
+        spawn_fetch_js(
+            r#"{projects: [
+              {dir: '/home/x/ayeaye', short: '~/x/ayeaye', session: null, exists: true},
+              {dir: '/home/x/dashboard', short: '~/x/dashboard', session: null, exists: true}
+            ]}"#,
+            r#"{ ok: true, status: 200, json: async () => ({pane: 'p1', session: 's1', created: 'window', agent: 'claude'}) }"#,
+        )
+    );
+    run(wrap(
+        &setup,
+        r#"
+await $('#carNew').onclick();
+await carDictated('check on mars rover status');
+if(fetchCalls.some(c => c.url === '/api/spawn')) throw new Error('an unresolved match must not spawn');
+const asked = spoken[spoken.length - 1];
+if(!asked.includes('ayeaye') || !asked.includes('dashboard'))
+  throw new Error('the unresolved question did not offer the nearest candidates by name: ' + JSON.stringify(asked));
+"#,
+    ));
+}
+
+// requirement 5: once resolved, the read-back is spoken (short name, brief,
+// ending "say yes to start"); an affirmative reply spawns, the success
+// sentence names the session and what was created, and `sel` becomes the
+// returned pane.
+#[test]
+fn the_readback_is_spoken_and_an_affirmative_reply_spawns_and_speaks_success() {
+    let setup = format!(
+        "{}\n{}\n{}\n{}\n{}\nlet agent = 'claude';\n",
+        dom_stub(),
+        location_js("?car=1"),
+        storage_js(None),
+        timer_stub_js(),
+        spawn_fetch_js(
+            r#"{projects: [{dir: '/home/p/toolkit', short: '~/p/toolkit', session: null, exists: true}]}"#,
+            r#"{ ok: true, status: 200, json: async () => ({pane: 'pane-9', session: 'sess-3', created: 'window', agent: 'claude'}) }"#,
+        )
+    );
+    run(wrap(
+        &setup,
+        r#"
+await $('#carNew').onclick();
+await carDictated('toolkit fix the login bug');
+const readback = spoken[spoken.length - 1];
+if(!readback.includes('~/p/toolkit')) throw new Error('the read-back does not name the project: ' + JSON.stringify(readback));
+if(!readback.includes('fix the login bug')) throw new Error('the read-back does not carry the brief: ' + JSON.stringify(readback));
+if(!readback.endsWith('say yes to start')) throw new Error('the read-back does not end "say yes to start": ' + JSON.stringify(readback));
+await carDictated('yes');
+const spawnCalls = fetchCalls.filter(c => c.url === '/api/spawn');
+if(spawnCalls.length !== 1) throw new Error('expected exactly one spawn POST, got ' + spawnCalls.length);
+const success = spoken[spoken.length - 1];
+if(!success.includes('sess-3')) throw new Error('the success sentence does not name the session: ' + JSON.stringify(success));
+if(!success.includes('window')) throw new Error('the success sentence does not say what was created: ' + JSON.stringify(success));
+if(sel !== 'pane-9') throw new Error('sel did not become the returned pane, got ' + sel);
+"#,
+    ));
+}
+
+// requirement 6: a non-affirmative reply cancels without ever posting to
+// /api/spawn, and a later dictation with the spawn flow cleared goes to
+// carSend (i.e. /api/send) exactly as it did before this feature existed.
+#[test]
+fn a_non_affirmative_reply_cancels_and_a_later_dictation_falls_back_to_send() {
+    let setup = format!(
+        "{}\n{}\n{}\n{}\n{}\nlet agent = 'claude';\n",
+        dom_stub(),
+        location_js("?car=1"),
+        storage_js(None),
+        timer_stub_js(),
+        r#"
+const fetchCalls = [];
+const fetch = async (url, opts) => {
+  fetchCalls.push({url, opts});
+  if(String(url).startsWith('/api/projects'))
+    return { ok: true, status: 200, json: async () => ({projects: [{dir: '/home/p/toolkit', short: '~/p/toolkit', session: null, exists: true}]}) };
+  if(url === '/api/spawn') throw new Error('cancellation must never reach spawn');
+  if(url === '/api/send') return { ok: true, status: 200, json: async () => ({}) };
+  throw new Error('unexpected fetch: ' + url);
+};
+"#
+    );
+    run(wrap(
+        &setup,
+        r#"
+await $('#carNew').onclick();
+await carDictated('toolkit fix the thing');
+await carDictated('no, never mind');
+if(spoken[spoken.length - 1] !== 'cancelled')
+  throw new Error('a non-affirmative reply should speak "cancelled", got ' + JSON.stringify(spoken));
+if(fetchCalls.some(c => c.url === '/api/spawn')) throw new Error('cancellation must not spawn');
+sel = 'pane-1';
+await carDictated('hello pane');
+const sendCalls = fetchCalls.filter(c => c.url === '/api/send');
+if(sendCalls.length !== 1) throw new Error('a dictation after cancellation should fall back to carSend, got ' + JSON.stringify(fetchCalls));
+"#,
+    ));
+}
+
+// requirement 7: both a spawn failure ({error: "..."}) and a thrown fetch
+// are surfaced through `msg(t, true)`, which is what car mode's own CSS
+// leans on to speak everything the driver can't read off the screen.
+#[test]
+fn a_spawn_error_response_and_a_thrown_fetch_are_both_spoken_through_msg() {
+    let setup = format!(
+        "{}\n{}\n{}\n{}\nlet agent = 'claude';\nlet spawnMode = 'error';\n{}\n",
+        dom_stub(),
+        location_js("?car=1"),
+        storage_js(None),
+        timer_stub_js(),
+        r#"
+const fetchCalls = [];
+const fetch = async (url, opts) => {
+  fetchCalls.push({url, opts});
+  if(String(url).startsWith('/api/projects'))
+    return { ok: true, status: 200, json: async () => ({projects: [{dir: '/home/p/toolkit', short: '~/p/toolkit', session: null, exists: true}]}) };
+  if(url === '/api/spawn'){
+    if(spawnMode === 'throw') throw new Error('offline');
+    return { ok: false, status: 500, json: async () => ({error: 'quota exceeded'}) };
+  }
+  throw new Error('unexpected fetch: ' + url);
+};
+"#
+    );
+    let source = format!("{}\n{}", msg_source(), car_source());
+    run(wrap_source(
+        &source,
+        &setup,
+        r#"
+await $('#carNew').onclick();
+await carDictated('toolkit fix the thing');
+await carDictated('yes');
+if(spoken[spoken.length - 1] !== 'quota exceeded')
+  throw new Error('a spawn error response should be spoken verbatim, got ' + JSON.stringify(spoken));
+
+spawnMode = 'throw';
+rec = null;   // the mic has fully stopped between the two dictations
+await $('#carNew').onclick();
+await carDictated('toolkit fix another thing');
+await carDictated('yes');
+if(spoken[spoken.length - 1] !== 'failed to start the agent')
+  throw new Error('a thrown spawn fetch should be spoken as a failure, got ' + JSON.stringify(spoken));
+"#,
+    ));
+}
+
+// ---- brief capture bounds ---------------------------------------------------
+// `setTimeout`/`clearTimeout` are plain globals the eval'd car block reaches
+// through its enclosing scope, exactly like `fetch` -- so a test can shadow
+// them here to record every (delay, cb) pair instead of scheduling anything
+// for real, and fire a cap by hand instead of waiting out a two-minute mic.
+// `timers` holds only what is still pending (a cleared entry is spliced
+// out); `clearTimeoutCalls` logs every id `clearTimeout` was ever called
+// with, cleared or not, so a test can check what a stop path actually did.
+fn timer_stub_js() -> &'static str {
+    r#"
+const timers = [];
+const clearTimeoutCalls = [];
+let nextTimerId = 1;
+function setTimeout(cb, delay){
+  const id = nextTimerId++;
+  timers.push({id, delay, cb});
+  return id;
+}
+function clearTimeout(id){
+  clearTimeoutCalls.push(id);
+  const at = timers.findIndex(t => t.id === id);
+  if(at !== -1) timers.splice(at, 1);
+}
+"#
+}
+
+fn car_new_setup() -> String {
+    format!(
+        "{}\n{}\n{}\n{}\n{}\n",
+        dom_stub(),
+        location_js("?car=1"),
+        storage_js(None),
+        no_fetch_js(),
+        timer_stub_js()
+    )
+}
+
+// starting a brief capture registers exactly one auto-stop timer, and its
+// delay is long enough to tolerate a pause mid-thought -- minutes of open
+// mic, not seconds. Nothing else about the start touches the clock.
+#[test]
+fn car_new_start_registers_exactly_one_cap_timer_with_a_pause_tolerant_delay() {
+    run(wrap(
+        &car_new_setup(),
+        r#"
+await $('#carNew').onclick();
+if(timers.length !== 1) throw new Error('expected exactly one timer registered by the capture start, got ' + timers.length);
+if(timers[0].delay < 60000) throw new Error('the cap delay is not pause-tolerant (>=60000ms), got ' + timers[0].delay);
+"#,
+    ));
+}
+
+// the cap firing while still recording behaves exactly like a manual tap:
+// it stops the capture, plays the (lower) stop cue, and re-renders the
+// button out of its recording state.
+#[test]
+fn car_new_cap_firing_stops_the_capture_like_a_manual_tap() {
+    run(wrap(
+        &car_new_setup(),
+        r#"
+await $('#carNew').onclick();
+if(!$('#carNew').classList.contains('rec')) throw new Error('the button did not render into its recording state');
+if(beepFreqs.length !== 1) throw new Error('starting the capture should have played exactly one cue, got ' + JSON.stringify(beepFreqs));
+timers[0].cb();
+if(stopRecCalls !== 1) throw new Error('the cap did not stop the recording, stopRecCalls=' + stopRecCalls);
+if(beepFreqs.length !== 2) throw new Error('the cap did not play a cue, got ' + JSON.stringify(beepFreqs));
+if(beepFreqs[1] >= beepFreqs[0]) throw new Error('the cap should play the lower stop cue, got ' + JSON.stringify(beepFreqs));
+if($('#carNew').classList.contains('rec')) throw new Error('the button is still rendered as recording after the cap fired');
+if($('#carNew').textContent === 'recording') throw new Error('the button text is still "recording" after the cap fired');
+"#,
+    ));
+}
+
+// a manual stop clears the pending cap timer, so it can never fire late into
+// a later capture: the timer is gone from the pending set, clearTimeout was
+// called with its id, and even calling the stale callback by hand afterward
+// -- as if a clear had somehow raced a fire -- is a no-op.
+#[test]
+fn car_new_manual_stop_clears_the_cap_timer() {
+    run(wrap(
+        &car_new_setup(),
+        r#"
+await $('#carNew').onclick();
+const first = timers[0];
+await $('#carNew').onclick();   // manual stop, rec still truthy
+if(timers.length !== 0) throw new Error('the cap timer is still pending after a manual stop');
+if(!clearTimeoutCalls.includes(first.id)) throw new Error('clearTimeout was never called with the started timer\'s id');
+const stopRecCallsAfterManualStop = stopRecCalls;
+const beepsAfterManualStop = beepFreqs.length;
+first.cb();   // firing the stale callback anyway must not double-stop
+if(stopRecCalls !== stopRecCallsAfterManualStop) throw new Error('the stale cap callback called stopRec again');
+if(beepFreqs.length !== beepsAfterManualStop) throw new Error('the stale cap callback played another cue');
+"#,
+    ));
+}
+
+// if the capture already ended some other way before the cap fires -- a
+// dropped mic, a race, anything not routed through the button's own stop
+// path -- firing the cap must be a pure no-op: no extra stopRec, no extra
+// beep.
+#[test]
+fn car_new_cap_firing_after_the_recording_already_ended_is_a_no_op() {
+    run(wrap(
+        &car_new_setup(),
+        r#"
+await $('#carNew').onclick();
+const beepsBeforeCap = beepFreqs.length;
+rec = null;   // the capture ended some other way, outside the button's own stop path
+timers[0].cb();
+if(stopRecCalls !== 0) throw new Error('the cap called stopRec on a capture that had already ended, stopRecCalls=' + stopRecCalls);
+if(beepFreqs.length !== beepsBeforeCap) throw new Error('the cap played a cue for a capture that had already ended');
+"#,
+    ));
+}
+
+// a refused mic on #carNew must not arm the spawn flow: no cue, no timer
+// registered, the button must not render as recording, and -- because
+// `carSpawn` was never set to non-null -- a later dictated capture (a prompt
+// answer) falls through to carSend (POSTs /api/send) rather than being
+// hijacked into the spawn flow.
+#[test]
+fn car_new_with_a_refused_microphone_does_not_arm_the_spawn_flow() {
+    let setup = format!(
+        "{}\nfunction startRec(){{ startRecCalls++; }}\n{}\n{}\n{}\n{}\n",
+        dom_stub(),
+        location_js("?car=1"),
+        storage_js(None),
+        timer_stub_js(),
+        r#"
+const fetchCalls = [];
+const fetch = async (url, opts) => {
+  fetchCalls.push({url, opts});
+  if(url === '/api/send') return { ok: true, status: 200, json: async () => ({}) };
+  throw new Error('unexpected fetch: ' + url);
+};
+"#
+    );
+    run(wrap(
+        &setup,
+        r#"
+await $('#carNew').onclick();
+if(startRecCalls !== 1) throw new Error('tapping #carNew did not attempt to start a recording');
+if(beepFreqs.length !== 0) throw new Error('a refused microphone must not cue "listening"');
+if(timers.length !== 0) throw new Error('a refused microphone must not register a cap timer');
+if($('#carNew').classList.contains('rec')) throw new Error('a refused microphone must not paint #carNew red');
+
+sel = 'pane-1';
+await carDictated('some words');
+const sendCalls = fetchCalls.filter(c => c.url === '/api/send');
+if(sendCalls.length !== 1)
+  throw new Error('a dictation after a refused #carNew capture should reach /api/send (the carSend fallthrough), got ' + JSON.stringify(fetchCalls));
+"#,
+    ));
+}
+
+// stopping a #carNew capture via a #carTalk tap (they share the one
+// recorder) must clear `carNewRec` too, not just the cap timer -- otherwise
+// #carNew keeps rendering as recording for an unrelated later #carTalk
+// capture. The stub's `stopRec` nulls `rec` synchronously (the shipped page's
+// real `stopRec` only nulls it once the recorder's own async `onstop`
+// fires), so a later capture is stood in for here by setting `rec` back to a
+// truthy value by hand before the render -- exactly the state a real
+// in-flight #carTalk capture would leave it in.
+#[test]
+fn stopping_a_car_new_capture_via_car_talk_clears_car_new_rec() {
+    run(wrap(
+        &car_new_setup(),
+        r#"
+await $('#carNew').onclick();
+if(!$('#carNew').classList.contains('rec')) throw new Error('the button did not render into its recording state');
+await $('#carTalk').onclick();
+rec = {};   // a later, unrelated capture (e.g. #carTalk answering a prompt) in flight
+busy = false;
+carTalkRender();
+if($('#carNew').classList.contains('rec')) throw new Error('#carNew is rendered as recording for a capture #carNew did not start');
+if($('#carNew').textContent === 'recording') throw new Error('#carNew still says "recording" for a capture #carNew did not start');
+"#,
+    ));
+}
+
+// requirement 8: the shipped page carries the #carNew markup between #carTalk
+// and #carLeave, and its CSS rules live in the car-mode CSS section.
+#[test]
+fn the_shipped_page_has_the_car_new_button_markup_and_css() {
+    let page =
+        String::from_utf8_lossy(ayeaye::assets::bytes("app.html").expect("the app is embedded"))
+            .into_owned();
+
+    assert!(
+        page.contains(r#"<button id="carNew" type="button">new agent</button>"#),
+        "the #carNew button markup is missing or worded differently"
+    );
+
+    let car_css_start = page
+        .find("/* ---- car mode")
+        .expect("a car mode CSS section exists");
+    let car_css_end = page[car_css_start..]
+        .find("</style>")
+        .map(|at| car_css_start + at)
+        .expect("the car CSS section ends before the stylesheet does");
+    let car_css = &page[car_css_start..car_css_end];
+
+    assert!(
+        car_css.contains("#carNew{")
+            && car_css.contains("#carNew.rec{")
+            && car_css.contains("#carNew:disabled{"),
+        "the #carNew CSS rules are missing from the car-mode CSS section: {car_css}"
+    );
+}

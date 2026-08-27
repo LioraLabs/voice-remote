@@ -490,6 +490,15 @@
   }
   #carTalk.rec{background:var(--red)}
   #carTalk:disabled{background:var(--panel);color:var(--faint)}
+  /* Secondary to #carTalk -- same viewport-unit sizing family, smaller and
+     outlined rather than filled, so the two never compete for the eye. */
+  #carNew{
+    flex:none;width:100%;min-height:10vh;min-width:60vw;border:1px solid var(--line2);
+    border-radius:var(--r-l);background:var(--panel2);color:var(--fg);
+    font-size:16px;font-weight:600;
+  }
+  #carNew.rec{background:var(--red);color:#16161e;border-color:transparent}
+  #carNew:disabled{background:var(--panel);color:var(--faint);border-color:var(--line)}
   #carLeave{align-self:center;border:0;background:none;color:var(--faint);
             font-size:11px;text-decoration:underline;padding:8px}
 </style>
@@ -592,6 +601,7 @@
   <div id="carLabel">…</div>
   <div id="carState"></div>
   <button id="carTalk" type="button" aria-label="tap and speak"></button>
+  <button id="carNew" type="button">new agent</button>
   <button id="carLeave" type="button">leave car mode</button>
 </div>
 
@@ -1971,6 +1981,7 @@ function carTalkRender(){
     talk.textContent = 'talk';
     talk.disabled = false;
   }
+  carNewRender();
 }
 // Blind-safe from the first frame: nothing is known about the board yet, so
 // the target says so and stays disabled rather than inviting a tap before
@@ -1989,6 +2000,11 @@ $('#carTalk').onclick = async () => {
   if(rec){
     beep(CAR_BEEP_STOP);
     stopRec();
+    // A tap here can be what stops a #carNew capture too (they share the one
+    // recorder) -- clearing unconditionally is a no-op when it wasn't.
+    clearTimeout(carBriefTimer);
+    carBriefTimer = null;
+    carNewRec = false;
   }else{
     await startRec();
     if(rec) beep(CAR_BEEP_START);
@@ -2176,6 +2192,228 @@ document.addEventListener('visibilitychange', ()=>{
   if(carMode && !document.hidden) carWakeLock();
 });
 
+// ---- dictated agent spawn --------------------------------------------------
+// #carNew starts the same kind of capture #carTalk does, but the dictated
+// text is routed by `carDictated` instead of going straight to the pane: a
+// brief to parse into a project + prompt, a follow-up naming just the
+// project, or a yes/no on the read-back. `carSpawn` is null exactly when
+// none of that is in flight, which is also what tells `carDictated` to fall
+// back to the ordinary carSend path.
+let carSpawn = null, carNewRec = false;
+
+// A brief is composed aloud in one pass and tolerates pauses mid-thought, so
+// nothing but a length cap ever auto-stops it -- no silence detection, no
+// other timer. Two minutes is long enough that a pause is never mistaken for
+// done; short enough that a forgotten open mic doesn't record the rest of
+// the drive. `carBriefTimer` is the one pending cap, or null when none is
+// running; every stop path -- the cap firing, a manual #carNew tap, or a
+// #carTalk tap stopping the same recording -- clears it, so it can never
+// fire late into a capture it wasn't started for.
+const CAR_BRIEF_MAX_MS = 120000;
+let carBriefTimer = null;
+
+// The cap firing behaves exactly like a manual tap: stop cue, stopRec,
+// re-render. Guarded on `rec` alone -- if the capture already ended some
+// other way, there is nothing left to stop.
+function carBriefCap(){
+  carBriefTimer = null;
+  if(!rec) return;
+  beep(CAR_BEEP_STOP);
+  stopRec();
+  carNewRec = false;
+  carTalkRender();
+}
+
+// idle/recording/disabled, decided in one place like carTalkRender decides
+// #carTalk's -- "recording" only while the capture in flight is one #carNew
+// itself started, and never gated on carPane: this button has to work with
+// zero panes on screen, since spawning one is the whole point of it.
+function carNewRender(){
+  const btn = $('#carNew');
+  const active = rec && carNewRec;
+  btn.classList.toggle('rec', !!active);
+  btn.textContent = active ? 'recording' : 'new agent';
+  btn.disabled = busy || !voiceOK;
+}
+
+$('#carNew').onclick = async () => {
+  if(busy) return;
+  if(rec){
+    beep(CAR_BEEP_STOP);
+    stopRec();
+    carNewRec = false;
+    clearTimeout(carBriefTimer);
+    carBriefTimer = null;
+  }else{
+    await startRec();
+    if(rec){
+      if(!carSpawn) carSpawn = {step:'brief'};
+      carNewRec = true;
+      beep(CAR_BEEP_START);
+      carBriefTimer = setTimeout(carBriefCap, CAR_BRIEF_MAX_MS);
+    }
+  }
+  carTalkRender();
+};
+
+// Lower-cased, punctuation and hyphens stripped -- the same normalization on
+// both sides is what lets "aye aye" find `ayeaye` and "pi scheduler" find
+// `pi-scheduler`: a project's basename squashes to one string, and a span of
+// the utterance's own words squashes to the same string when it's the
+// spoken form of that name.
+function carSquash(s){ return s.toLowerCase().replace(/[^a-z0-9]/g, ''); }
+function carTokenize(s){ return s.trim().split(/\s+/).filter(Boolean); }
+function carBasename(dir){
+  const parts = dir.replace(/\/+$/, '').split('/');
+  return parts[parts.length - 1] || dir;
+}
+
+// The leftmost, shortest span of consecutive tokens whose squashed
+// concatenation equals `target`, or null. Bounded by target's own length, so
+// this never walks past the point it could still possibly match.
+function carMatchSpan(tokens, target){
+  if(!target) return null;
+  for(let i = 0; i < tokens.length; i++){
+    let acc = '';
+    for(let j = i; j < tokens.length; j++){
+      acc += carSquash(tokens[j]);
+      if(acc === target) return {start: i, end: j + 1};
+      if(acc.length >= target.length) break;
+    }
+  }
+  return null;
+}
+
+function carMatchProjects(tokens, projects){
+  const matches = [];
+  for(const row of projects){
+    const span = carMatchSpan(tokens, carSquash(carBasename(row.dir)));
+    if(span) matches.push({row, span});
+  }
+  return matches;
+}
+
+// The original words, original spelling and punctuation, from just past the
+// matched span -- trimmed of at most one leading filler word and then at
+// most one leading connective, otherwise passed through untouched.
+function carBrief(tokens, afterIndex){
+  let rest = tokens.slice(afterIndex);
+  if(rest.length && /^(repo|repository|project)$/i.test(rest[0])) rest = rest.slice(1);
+  if(rest.length && /^(and|to)$/i.test(rest[0])) rest = rest.slice(1);
+  return rest.join(' ');
+}
+
+function carListNames(names){
+  if(names.length === 1) return names[0];
+  return names.slice(0, -1).join(', ') + ' or ' + names[names.length - 1];
+}
+
+// ponytail: naive nearest-candidate heuristic -- rows that share a whole
+// word with the utterance, else just the first few ranked rows (the server
+// already sorts them recents-first). Upgrade to a real fuzzy/edit-distance
+// rank if this ever misses an obvious candidate.
+function carNearest(projects, tokens){
+  const utoks = tokens.map(t => carSquash(t));
+  const scored = projects.filter(row =>
+    carBasename(row.dir).toLowerCase().split(/[^a-z0-9]+/).filter(Boolean)
+      .some(w => utoks.includes(w)));
+  return (scored.length ? scored : projects).slice(0, 3);
+}
+
+function carNearestQuestion(projects, tokens){
+  const near = carNearest(projects, tokens);
+  if(!near.length) return "I didn't catch a project — which one did you mean?";
+  return `I didn't catch that project — did you mean ${carListNames(near.map(r => carBasename(r.dir)))}?`;
+}
+
+function carAmbiguousQuestion(matches){
+  const names = matches.map(m => m.row.short);
+  return `that matches more than one project — ${carListNames(names)} — which one?`;
+}
+
+// An affirmative reply to the read-back, matched on the normalized leading
+// word(s) only -- "go ahead now" and "do it please" both count.
+const CAR_AFFIRM = ['yes','yeah','yep','sure','confirm','go ahead','go','start','do it'];
+function carAffirmative(text){
+  const norm = text.trim().toLowerCase().replace(/[^a-z0-9 ]+/g, '').replace(/\s+/g, ' ').trim();
+  return CAR_AFFIRM.some(p => norm === p || norm.startsWith(p + ' '));
+}
+
+async function carFetchProjects(){
+  const r = await fetch('/api/projects?q=');
+  const d = await r.json();
+  if(!r.ok || !d || !Array.isArray(d.projects)) throw new Error('failed to load projects');
+  return d.projects;
+}
+
+// The one place the three-way match branch and its read-back are authored:
+// exactly one match reads the project + brief back and moves to 'confirm';
+// zero or many stay in 'project' and ask. `keptBrief` is what a project-only
+// follow-up already settled on -- left undefined for a fresh utterance, so a
+// single match derives the brief from what follows the matched span instead,
+// and an unresolved one falls back to the whole utterance as the kept brief.
+function carResolveProject(text, projects, keptBrief){
+  const tokens = carTokenize(text);
+  const matches = carMatchProjects(tokens, projects);
+  if(matches.length === 1){
+    const {row, span} = matches[0];
+    const brief = keptBrief !== undefined ? keptBrief : carBrief(tokens, span.end);
+    carSpawn = {step:'confirm', dir: row.dir, short: row.short, brief};
+    speak(`${row.short} — ${brief} — say yes to start`);
+  }else{
+    const brief = keptBrief !== undefined ? keptBrief : text;
+    carSpawn = {step:'project', brief};
+    speak(matches.length === 0 ? carNearestQuestion(projects, tokens) : carAmbiguousQuestion(matches));
+  }
+}
+
+// step:'brief' -- the first capture after tapping #carNew: parse project and
+// brief out of the same utterance in one pass.
+async function carParseBrief(text){
+  let projects;
+  try{ projects = await carFetchProjects(); }
+  catch(e){ carSpawn = null; return msg('could not load projects', true); }
+  carResolveProject(text, projects);
+}
+
+// step:'project' -- a follow-up naming just the project; the brief kept from
+// the first pass is reused untouched either way.
+async function carParseProjectOnly(text, brief){
+  let projects;
+  try{ projects = await carFetchProjects(); }
+  catch(e){ carSpawn = null; return msg('could not load projects', true); }
+  carResolveProject(text, projects, brief);
+}
+
+// step:'confirm' -- spawning goes through /api/spawn unchanged; the outcome
+// is spoken, since there is no screen being watched to show it on.
+async function carConfirmSpawn(text, state){
+  if(!carAffirmative(text)){
+    carSpawn = null;
+    speak('cancelled');
+    return;
+  }
+  try{
+    const r = await fetch('/api/spawn', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({dir: state.dir, agent, prompt: state.brief})});
+    const d = await r.json().catch(()=>({}));
+    carSpawn = null;
+    if(!r.ok || d.error) return msg(d.error || 'failed to start the agent', true);
+    sel = d.pane;
+    speak(`${d.agent} started in ${state.short} — new ${d.created}, session ${d.session}`);
+  }catch(e){
+    carSpawn = null;
+    msg('failed to start the agent', true);
+  }
+}
+
+async function carDictated(text){
+  if(carSpawn === null) return carSend(text);
+  if(carSpawn.step === 'brief') return carParseBrief(text);
+  if(carSpawn.step === 'project') return carParseProjectOnly(text, carSpawn.brief);
+  if(carSpawn.step === 'confirm') return carConfirmSpawn(text, carSpawn);
+}
+
 // ---- recording ------------------------------------------------------------
 async function startRec(){
   let stream;
@@ -2237,7 +2475,7 @@ async function sendClip(blob){
     if(d.error){ msg(d.error, true); }
     // Car mode has no review step: the driver cannot read a draft, so the
     // dictated text goes straight to the pane and the outcome is spoken.
-    else if(carMode){ carSend(d.final); }
+    else if(carMode){ carDictated(d.final); }
     else{
       $('#draft').value = d.final;
       $('#draft').classList.add('show');
