@@ -1018,6 +1018,31 @@ pub async fn pane_vocabulary(settings: &Settings, qualified: &str) -> String {
     if qualified.trim().is_empty() {
         return String::new();
     }
+    if let Some(base) = remote(settings, qualified) {
+        let query = format!(
+            "/api/pane?{}",
+            form_urlencoded::Serializer::new(String::new())
+                .append_pair("id", qualified)
+                .finish()
+        );
+        let Ok(answer) = crate::peers::forward(base, &settings.token, "GET", &query, &[]).await
+        else {
+            return String::new();
+        };
+        if answer.status != StatusCode::OK.as_u16() {
+            return String::new();
+        }
+        let captured = core::str::from_utf8(&answer.body)
+            .ok()
+            .and_then(|body| json::parse(body).ok())
+            .and_then(|body| {
+                body.get("text")
+                    .and_then(json::Value::text)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default();
+        return vocab::on_screen(&captured);
+    }
     let Some(id) = local_pane(settings, qualified).await else {
         return String::new();
     };
@@ -1372,6 +1397,49 @@ mod tests {
             HeaderValue::from_static("shared-secret"),
         );
         headers
+    }
+
+    #[tokio::test]
+    async fn remote_pane_vocabulary_is_read_as_text_without_sending_audio() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let spoke = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            let read = stream.read(&mut request).await.unwrap();
+            let request = String::from_utf8_lossy(&request[..read]);
+            assert!(
+                request.starts_with("GET /api/pane?id=spoke%2F%257 HTTP/1.1\r\n"),
+                "{request}"
+            );
+            assert!(request.contains("\r\nX-Voice-Token: shared-secret\r\n"));
+            assert!(request.ends_with("\r\n\r\n"), "the spoke receives no body");
+            let body =
+                r#"{"text":"old_name\nrun parse_config.py newestThing","cols":80,"rows":24}"#;
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+        let settings = peer_settings(&format!("http://{address}/"));
+
+        assert_eq!(
+            super::pane_vocabulary(&settings, "spoke/%7").await,
+            "parse_config.py newestThing old_name"
+        );
+        spoke.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_remote_vocabulary_is_empty() {
+        let settings = peer_settings("http://127.0.0.1:0");
+        assert_eq!(super::pane_vocabulary(&settings, "spoke/%7").await, "");
     }
 
     #[tokio::test]
