@@ -1520,18 +1520,18 @@ async function loadProjects(){
     el.innerHTML = `<span class="p"></span><span class="s">${
       p.exists ? '↳ '+esc(p.session) : esc(p.session)}</span>`;
     el.querySelector('.p').textContent = p.short;
-    el.onclick = ()=> spawn(p);
+    el.onclick = ()=> spawn(p, host);
     box.appendChild(el);
   });
   if(!d.projects.length) box.textContent = 'nothing matching';
 }
 
-async function spawn(p){
+async function spawn(p, host){
   msg(`starting ${agent} in ${p.session}…`);
   try{
     const r = await fetch('/api/spawn', {method:'POST',
       headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({dir:p.dir, agent, host:$('#phost').value || overviewHost})});
+      body: JSON.stringify({dir:p.dir, agent, host})});
     const d = await r.json();
     if(d.error) return msg(d.error, true);
     msg(`${agent} started · new ${d.created} in ${d.session}`);

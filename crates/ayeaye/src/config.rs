@@ -97,6 +97,8 @@ pub enum ConfigError {
     /// An argument nobody recognises. Refused rather than ignored: a typo'd
     /// `--prot 9000` that silently binds 8911 is worse than a refusal.
     UnknownArgument(String),
+    /// A machine role other than hub or satellite.
+    BadRole(String),
     /// No token in the environment and none on disk.
     NoToken(String),
     /// This machine's name is not one a pane id could carry. Refused at startup
@@ -114,6 +116,7 @@ impl fmt::Display for ConfigError {
             ConfigError::MissingValue(flag) => write!(out, "{flag} needs a value"),
             ConfigError::NotAPort(value) => write!(out, "{value:?} is not a port number"),
             ConfigError::UnknownArgument(arg) => write!(out, "unknown argument {arg:?}"),
+            ConfigError::BadRole(role) => write!(out, "invalid machine role {role:?}"),
             ConfigError::NoToken(why) => write!(out, "{why}"),
             ConfigError::BadName(BadName::Empty) => {
                 write!(out, "this machine's name is empty")
@@ -189,6 +192,12 @@ impl Settings {
         // then a name it can at least be routed by, because every pane id on
         // this machine is qualified with this and there is no "unnamed".
         let peers = resolve_peers(&env, nodename)?;
+        let satellite = match env("ROLE") {
+            None => false,
+            Some(role) if role.eq_ignore_ascii_case("hub") => false,
+            Some(role) if role.eq_ignore_ascii_case("satellite") => true,
+            Some(role) => return Err(ConfigError::BadRole(role)),
+        };
         let state = state_dir();
         Ok(Settings {
             allowed_hosts: AllowedHosts::new(&bind, port, &extra),
@@ -213,7 +222,7 @@ impl Settings {
                 .map(crate::push::Store::load)
                 .map(Mutex::new)
                 .map(Arc::new),
-            satellite: env("ROLE").is_some_and(|role| role.eq_ignore_ascii_case("satellite")),
+            satellite,
         })
     }
 
@@ -755,12 +764,16 @@ mod tests {
 
     #[test]
     fn setup_role_marks_only_satellites() {
-        let satellite = resolve(&[], |name| (name == "ROLE").then(|| "satellite".into()))
+        let satellite = resolve(&[], |name| (name == "ROLE").then(|| "SaTeLlItE".into()))
             .expect("satellite settings");
         assert!(satellite.satellite);
         let hub =
-            resolve(&[], |name| (name == "ROLE").then(|| "hub".into())).expect("hub settings");
+            resolve(&[], |name| (name == "ROLE").then(|| "HuB".into())).expect("hub settings");
         assert!(!hub.satellite);
+        let typo = resolve(&[], |name| (name == "ROLE").then(|| "satelite".into()))
+            .expect_err("a typo must stop startup before the watcher starts");
+        assert_eq!(typo, ConfigError::BadRole("satelite".into()));
+        assert!(typo.to_string().contains("satelite"));
     }
 
     // AYEAYE-42 — an argument beats the environment, and the environment beats

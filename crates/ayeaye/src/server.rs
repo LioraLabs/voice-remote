@@ -1540,11 +1540,11 @@ if (JSON.stringify(groups) !== JSON.stringify([['Å/%1'], ['å/%2'], ['spoke/%3'
         let spawn = function("async function spawn", "\n\nfunction togglePicker");
         let harness = format!(
             r#"let overviewHost='', overviewHosts=[], pqSeq=0, agent='codex', sel=null;
-let panes=[];
+let panes=[], buttons=[];
 const elements={{
   phost: {{value:'', replaceChildren(...children){{this.children=children; this.value=children[0]?.value||'';}}}},
   ovstatus: {{textContent:''}}, ovlist: {{innerHTML:'', appendChild(){{}}}},
-  pq: {{value:'aye'}}, plist: {{innerHTML:'', appendChild(){{}}}}
+  pq: {{value:'aye'}}, plist: {{innerHTML:'', appendChild(button){{buttons.push(button);}}}}
 }};
 const $ = id => elements[id.slice(1)];
 const document = {{createElement: tag => ({{tag, value:'', textContent:'', className:'',
@@ -1565,14 +1565,15 @@ const esc=x=>x, msg=()=>{{}}, togglePicker=()=>{{}}, syncTarget=()=>calls.push([
   await loadOverview();
   if(elements.phost.value !== 'hub') throw new Error('picker did not default local');
   elements.phost.value='spoke';
-  replies.push({{projects:[]}});
+  replies.push({{projects:[{{dir:'/work', session:'work', short:'work', exists:false}}]}});
   await loadProjects();
   if(calls.at(-1)[0] !== '/api/projects?q=aye&host=spoke') throw new Error('project request not scoped');
+  elements.phost.value='hub';
   replies.push({{pane:'spoke/%9', session:'work', created:'session'}});
   loadPanes=async()=>{{ await new Promise(resolve=>setTimeout(resolve, 5)); sel=null; }};
-  await spawn({{dir:'/work', session:'work'}});
+  await buttons[0].onclick();
   const request=JSON.parse(calls.find(call=>call[0]==='/api/spawn')[1].body);
-  if(request.host !== 'spoke' || sel !== 'spoke/%9') throw new Error('remote spawn selection lost');
+  if(request.host !== 'spoke' || sel !== 'spoke/%9') throw new Error('project escaped its result host');
   if(!calls.some(call=>call[0]==='session') || !calls.some(call=>call[0]==='mode' && call[1]==='term'))
     throw new Error('spawn did not open session');
 }})().catch(error=>{{console.error(error); process.exitCode=1;}});"#
