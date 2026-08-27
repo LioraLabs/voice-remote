@@ -186,37 +186,7 @@ impl Settings {
         // need not show a real hostname; then what the machine calls itself;
         // then a name it can at least be routed by, because every pane id on
         // this machine is qualified with this and there is no "unnamed".
-        let here = HostName::new(&machine_name(&env, nodename)).map_err(ConfigError::BadName)?;
-        let mut peers = vec![Peer::here(here)];
-        if let Some(peer_list) = env("PEERS") {
-            for entry in peer_list.split(',') {
-                let (name, url) = entry
-                    .split_once('=')
-                    .filter(|(name, url)| !name.trim().is_empty() && !url.trim().is_empty())
-                    .ok_or_else(|| ConfigError::BadPeer(entry.to_string()))?;
-                let name =
-                    HostName::new(name).map_err(|_| ConfigError::BadPeer(entry.to_string()))?;
-                if peers
-                    .iter()
-                    .any(|peer| peer.name().as_str().eq_ignore_ascii_case(name.as_str()))
-                {
-                    return Err(ConfigError::BadPeer(entry.to_string()));
-                }
-                let url = url.trim();
-                let Some(authority) = url.strip_prefix("http://") else {
-                    return Err(ConfigError::BadPeer(entry.to_string()));
-                };
-                let authority = authority.strip_suffix('/').unwrap_or(authority);
-                if authority.is_empty() || authority.contains(['/', '?', '#']) {
-                    return Err(ConfigError::BadPeer(entry.to_string()));
-                }
-                peers.push(Peer::over(
-                    name,
-                    Transport::Http(url.strip_suffix('/').unwrap_or(url).to_string()),
-                ));
-            }
-        }
-        let peers = Registry::new(peers).expect("one local peer and unique peer names");
+        let peers = resolve_peers(&env, nodename)?;
         let state = state_dir();
         Ok(Settings {
             allowed_hosts: AllowedHosts::new(&bind, port, &extra),
@@ -244,10 +214,54 @@ impl Settings {
         })
     }
 
+    /// Resolve the same ordered peer registry used by the daemon.
+    pub fn peers(
+        env: impl Fn(&str) -> Option<String>,
+        nodename: Option<String>,
+    ) -> Result<Registry, ConfigError> {
+        resolve_peers(&env, nodename)
+    }
+
     /// The address to hand a listener.
     pub fn address(&self) -> String {
         format!("{}:{}", self.bind, self.port)
     }
+}
+
+fn resolve_peers(
+    env: &impl Fn(&str) -> Option<String>,
+    nodename: Option<String>,
+) -> Result<Registry, ConfigError> {
+    let here = HostName::new(&machine_name(env, nodename)).map_err(ConfigError::BadName)?;
+    let mut peers = vec![Peer::here(here)];
+    if let Some(peer_list) = env("PEERS") {
+        for entry in peer_list.split(',') {
+            let (name, url) = entry
+                .split_once('=')
+                .filter(|(name, url)| !name.trim().is_empty() && !url.trim().is_empty())
+                .ok_or_else(|| ConfigError::BadPeer(entry.to_string()))?;
+            let name = HostName::new(name).map_err(|_| ConfigError::BadPeer(entry.to_string()))?;
+            if peers
+                .iter()
+                .any(|peer| peer.name().as_str().eq_ignore_ascii_case(name.as_str()))
+            {
+                return Err(ConfigError::BadPeer(entry.to_string()));
+            }
+            let url = url.trim();
+            let Some(authority) = url.strip_prefix("http://") else {
+                return Err(ConfigError::BadPeer(entry.to_string()));
+            };
+            let authority = authority.strip_suffix('/').unwrap_or(authority);
+            if authority.is_empty() || authority.contains(['/', '?', '#']) {
+                return Err(ConfigError::BadPeer(entry.to_string()));
+            }
+            peers.push(Peer::over(
+                name,
+                Transport::Http(url.strip_suffix('/').unwrap_or(url).to_string()),
+            ));
+        }
+    }
+    Ok(Registry::new(peers).expect("one local peer and unique peer names"))
 }
 
 /// What this machine calls itself.

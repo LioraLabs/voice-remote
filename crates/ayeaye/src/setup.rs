@@ -24,7 +24,9 @@ use std::path::{Path, PathBuf};
 
 use ayeaye_core::model::settings;
 use ayeaye_core::service::{Definition, Layout, Session, manual_instructions};
-use ayeaye_core::setup::{Choices, Consent, Consequence, Existing, Plan, Step, plan};
+use ayeaye_core::setup::{
+    Choices, Consent, Consequence, Existing, Plan, Role, Satellite, Step, plan,
+};
 
 use crate::models::{self, Smoke};
 use crate::probe::Captured;
@@ -80,6 +82,9 @@ pub trait Ask {
     fn choose(&self, _question: &str, _options: &[String]) -> Option<usize> {
         None
     }
+    fn input(&self, _question: &str) -> Option<String> {
+        None
+    }
 }
 
 /// A real terminal.
@@ -111,6 +116,15 @@ impl Ask for Tty {
             .ok()
             .filter(|choice| (1..=options.len()).contains(choice))
             .map(|choice| choice - 1)
+    }
+
+    fn input(&self, question: &str) -> Option<String> {
+        print!("{question}: ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line).ok()?;
+        let answer = line.trim();
+        (!answer.is_empty()).then(|| answer.to_string())
     }
 }
 
@@ -252,7 +266,7 @@ pub struct Run<'a> {
 /// Split from [`carry_out`] so that what setup *would* do can be asked for
 /// without doing any of it — which is what the printed plan above the questions
 /// is, and what makes the questions informed consent rather than a prompt.
-pub fn decide(run: &Run<'_>, ask: &impl Ask) -> Plan {
+pub fn decide(run: &Run<'_>, ask: &impl Ask) -> Result<Plan, String> {
     let Run {
         captured,
         places,
@@ -267,10 +281,23 @@ pub fn decide(run: &Run<'_>, ask: &impl Ask) -> Plan {
         // then refuses to use.
         key: std::fs::read_to_string(&places.token_file).is_ok_and(|held| !held.trim().is_empty()),
     };
+    let role = match ask.choose("what is this machine?", &["hub".into(), "satellite".into()]) {
+        Some(1) => Role::Satellite(Satellite {
+            name: ask.input("name").ok_or("satellite name is required")?,
+            bind: ask
+                .input("bind address")
+                .ok_or("satellite bind address is required")?,
+            token: ask
+                .input("shared token")
+                .ok_or("satellite shared token is required")?,
+        }),
+        _ => Role::Hub,
+    };
     let choices = Choices {
         consent: Consent::default(),
         service: !flags.no_service,
         models: !flags.no_model,
+        role,
     };
 
     // Asked once, having seen what there is to consent to. A plan built with no
@@ -294,12 +321,12 @@ pub fn decide(run: &Run<'_>, ask: &impl Ask) -> Plan {
         }
     }
 
-    plan(
+    Ok(plan(
         &machine,
         session.is_some(),
         &existing,
         &Choices { consent, ..choices },
-    )
+    ))
 }
 
 /// Do it.
@@ -338,8 +365,16 @@ pub fn carry_out<R: Runner, S: Smoke>(
                 ));
                 debug_assert!(!key.is_empty());
             }
+            Step::WriteSharedKey => {
+                let satellite = plan.satellite.as_ref().expect("satellite settings");
+                write_key(&places.token_file, &satellite.token)?;
+                did.lines.push(format!(
+                    "wrote the shared key at {}",
+                    places.token_file.display()
+                ));
+            }
             Step::WriteSettings => {
-                let written = write_settings(places, flags)?;
+                let written = write_settings(places, flags, plan.satellite.as_ref())?;
                 did.lines.push(written);
             }
             Step::ChooseModels => {
@@ -446,26 +481,7 @@ fn mint(path: &Path) -> Result<String, Failed> {
         .and_then(|mut source| source.read_exact(&mut bytes))
         .map_err(disk(format!("read {KEY_BYTES} bytes from {ENTROPY}")))?;
     let key = ayeaye_core::setup::urlsafe(&bytes);
-
-    let dir = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir).map_err(disk(format!("create {}", dir.display())))?;
-    let temporary = dir.join(format!(
-        ".{}.new",
-        path.file_name().unwrap_or_default().to_string_lossy()
-    ));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(&temporary)
-        .map_err(disk(format!("write {}", temporary.display())))?;
-    writeln!(file, "{key}").map_err(disk(format!("write {}", temporary.display())))?;
-    drop(file);
-    std::fs::rename(&temporary, path).map_err(disk(format!("rename to {}", path.display())))?;
+    write_key(path, &key)?;
     Ok(key)
 }
 
@@ -475,9 +491,16 @@ fn mint(path: &Path) -> Result<String, Failed> {
 /// belongs to whoever put it there. The keys it does own are written every run,
 /// so a settings file and a service definition installed months apart cannot
 /// disagree about the port.
-fn write_settings(places: &Places, flags: &Flags) -> Result<String, Failed> {
+fn write_settings(
+    places: &Places,
+    flags: &Flags,
+    satellite: Option<&Satellite>,
+) -> Result<String, Failed> {
     let mut wanted: Vec<(&str, String)> = Vec::new();
-    if let Some(bind) = &flags.bind {
+    if let Some(satellite) = satellite {
+        wanted.push(("NAME", satellite.name.clone()));
+        wanted.push(("BIND", satellite.bind.clone()));
+    } else if let Some(bind) = &flags.bind {
         wanted.push(("BIND", bind.clone()));
     }
     if let Some(port) = flags.port {
@@ -519,6 +542,31 @@ fn write_settings(places: &Places, flags: &Flags) -> Result<String, Failed> {
     std::fs::write(&places.config_file, after)
         .map_err(|why| Failed::Disk(format!("write {}: {why}", places.config_file.display())))?;
     Ok(format!("wrote {}", places.config_file.display()))
+}
+
+fn write_key(path: &Path, key: &str) -> Result<(), Failed> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)
+        .map_err(|why| Failed::Disk(format!("create {}: {why}", dir.display())))?;
+    let temporary = dir.join(format!(
+        ".{}.new",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&temporary)
+        .map_err(|why| Failed::Disk(format!("write {}: {why}", temporary.display())))?;
+    writeln!(file, "{key}")
+        .map_err(|why| Failed::Disk(format!("write {}: {why}", temporary.display())))?;
+    drop(file);
+    std::fs::rename(&temporary, path)
+        .map_err(|why| Failed::Disk(format!("rename to {}: {why}", path.display())))
 }
 
 /// Write down what was agreed to, and when.
@@ -728,6 +776,105 @@ mod tests {
         );
     }
 
+    struct SatelliteAnswers;
+
+    impl Ask for SatelliteAnswers {
+        fn confirm(&self, _question: &str, _default: bool) -> bool {
+            panic!("satellite setup must not ask about a service")
+        }
+        fn choose(&self, _question: &str, _options: &[String]) -> Option<usize> {
+            Some(1)
+        }
+        fn input(&self, question: &str) -> Option<String> {
+            Some(
+                match question {
+                    "name" => "desk",
+                    "bind address" => "10.0.0.2",
+                    "shared token" => "shared",
+                    _ => return None,
+                }
+                .to_string(),
+            )
+        }
+    }
+
+    struct IncompleteSatellite;
+
+    impl Ask for IncompleteSatellite {
+        fn confirm(&self, _question: &str, _default: bool) -> bool {
+            panic!("satellite setup must not ask about a service")
+        }
+        fn choose(&self, _question: &str, _options: &[String]) -> Option<usize> {
+            Some(1)
+        }
+        fn input(&self, question: &str) -> Option<String> {
+            (question == "name").then(|| "desk".to_string())
+        }
+    }
+
+    #[test]
+    fn incomplete_satellite_answers_are_refused_not_changed_to_hub() {
+        let root = scratch("incomplete-satellite");
+        let captured = machine_with(&["tmux"]);
+        let places = places(&root);
+        let layout = layout(&root);
+        let flags = Flags::default();
+        let error = decide(
+            &Run {
+                captured: &captured,
+                places: &places,
+                session: None,
+                layout: &layout,
+                program: "/opt/ayeaye",
+                flags: &flags,
+            },
+            &IncompleteSatellite,
+        )
+        .unwrap_err();
+        assert!(error.contains("satellite"), "{error}");
+        assert!(!places.token_file.exists(), "must not mint a hub token");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn satellite_setup_only_collects_and_writes_spoke_settings() {
+        let root = scratch("satellite");
+        let captured = machine_with(&["tmux"]);
+        let flags = Flags {
+            no_service: true,
+            ..Flags::default()
+        };
+        let places = places(&root);
+        let layout = layout(&root);
+        let run = Run {
+            captured: &captured,
+            places: &places,
+            session: None,
+            layout: &layout,
+            program: "/opt/ayeaye",
+            flags: &flags,
+        };
+        let decided = decide(&run, &SatelliteAnswers).expect("complete satellite answers");
+        assert!(!decided.steps.contains(&Step::ChooseModels));
+        carry_out(
+            &decided,
+            &run,
+            Recorder::default(),
+            &mut NoSmoke,
+            &SatelliteAnswers,
+            "1",
+        )
+        .expect("satellite setup");
+        let settings = std::fs::read_to_string(&places.config_file).unwrap();
+        assert!(settings.contains("AYEAYE_NAME=desk"), "{settings}");
+        assert!(settings.contains("AYEAYE_BIND=10.0.0.2"), "{settings}");
+        assert_eq!(
+            std::fs::read_to_string(&places.token_file).unwrap(),
+            "shared\n"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn offline_model_discovery_does_not_abort_setup() {
         let root = scratch("offline-models");
@@ -747,7 +894,7 @@ mod tests {
             program: "/opt/ayeaye",
             flags: &flags,
         };
-        let plan = decide(&run, &Assumed(true));
+        let plan = decide(&run, &Assumed(true)).unwrap();
         let did = carry_out(
             &plan,
             &run,
@@ -787,7 +934,7 @@ mod tests {
             program: "/opt/ayeaye",
             flags: &flags,
         };
-        let decided = decide(&run, &Assumed(false));
+        let decided = decide(&run, &Assumed(false)).unwrap();
         assert!(!decided.consequential());
         assert!(
             decided.declined.contains(&Step::EnableService),
@@ -837,7 +984,7 @@ mod tests {
             program: "/opt/ayeaye",
             flags: &flags,
         };
-        let decided = decide(&run, &Assumed(false));
+        let decided = decide(&run, &Assumed(false)).unwrap();
         let runner = Recorder::default();
         let did = carry_out(&decided, &run, &runner, &mut NoSmoke, &Assumed(false), "1")
             .expect("it should finish");
@@ -901,7 +1048,8 @@ mod tests {
                 flags: &flags,
             },
             &Assumed(true),
-        );
+        )
+        .unwrap();
         assert!(!decided.steps.contains(&Step::MintKey));
 
         // And two keys are never the same key.
@@ -935,7 +1083,8 @@ mod tests {
                 flags: &flags,
             },
             &Assumed(true),
-        );
+        )
+        .unwrap();
         assert!(decided.steps.contains(&Step::MintKey));
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -960,6 +1109,7 @@ mod tests {
                 port: Some(9001),
                 ..Flags::default()
             },
+            None,
         )
         .expect("written");
         let after = std::fs::read_to_string(&places.config_file).expect("readable");
@@ -986,7 +1136,7 @@ mod tests {
         let places = places(&root);
         std::fs::create_dir_all(places.config_file.parent().unwrap()).unwrap();
         std::fs::write(&places.config_file, "AYEAYE_BIND=10.0.0.1\n").unwrap();
-        let said = write_settings(&places, &Flags::default()).expect("fine");
+        let said = write_settings(&places, &Flags::default(), None).expect("fine");
         assert!(said.contains("already correct"), "{said}");
         assert_eq!(
             std::fs::read_to_string(&places.config_file).unwrap(),
@@ -1029,7 +1179,8 @@ mod tests {
         let agreed = decide(
             &run(&captured, &places, &session, &layout, &flags),
             &Assumed(false),
-        );
+        )
+        .unwrap();
         record_consent(&places.state_dir, &agreed, "1000").expect("recorded");
 
         let cautious = Flags {
@@ -1039,7 +1190,8 @@ mod tests {
         let declined = decide(
             &run(&captured, &places, &session, &layout, &cautious),
             &Assumed(false),
-        );
+        )
+        .unwrap();
         record_consent(&places.state_dir, &declined, "2000").expect("recorded");
 
         let held = std::fs::read_to_string(places.state_dir.join("consent")).expect("a record");
@@ -1073,7 +1225,7 @@ mod tests {
             program: "/opt/ayeaye",
             flags: &flags,
         };
-        let decided = decide(&run, &Assumed(true));
+        let decided = decide(&run, &Assumed(true)).unwrap();
         assert!(!decided.steps.contains(&Step::InstallService));
         let runner = Recorder::default();
         let did = carry_out(&decided, &run, &runner, &mut NoSmoke, &Assumed(false), "1")
@@ -1109,7 +1261,7 @@ mod tests {
             program: "/opt/ayeaye",
             flags: &flags,
         };
-        let decided = decide(&run, &Assumed(false));
+        let decided = decide(&run, &Assumed(false)).unwrap();
         let runner = Recorder::default();
         let did = carry_out(&decided, &run, &runner, &mut NoSmoke, &Assumed(false), "1")
             .expect("a finished run");
@@ -1188,7 +1340,7 @@ mod tests {
         std::fs::write(&places.config_file, [0xff, 0xfe, 0x00, 0x41]).unwrap();
         let before = std::fs::read(&places.config_file).unwrap();
 
-        let why = write_settings(&places, &Flags::default())
+        let why = write_settings(&places, &Flags::default(), None)
             .expect_err("it must refuse rather than truncate");
         assert!(why.to_string().contains("left alone"), "{why}");
         assert_eq!(
@@ -1223,7 +1375,7 @@ mod tests {
             program: "/opt/ayeaye",
             flags: &flags,
         };
-        let decided = decide(&run, &Assumed(false));
+        let decided = decide(&run, &Assumed(false)).unwrap();
 
         // A runner that refuses everything, so the enable fails and the run
         // stops partway.

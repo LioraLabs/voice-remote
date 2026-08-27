@@ -599,34 +599,49 @@ fn setup_verb(args: &[String]) -> ExitCode {
     } else {
         setup::decide(&run, &setup::Assumed(false))
     };
+    let plan = match plan {
+        Ok(plan) => plan,
+        Err(why) => return complain(&format!("ayeaye: {why}")),
+    };
 
-    let cleanup = match models::cleanup_policy(&places.config_file) {
-        Ok(cleanup) => cleanup,
-        Err(why) => return complain(&format!("ayeaye: {why}")),
-    };
-    let settings = match models::settings(&places.config_file) {
-        Ok(settings) => settings,
-        Err(why) => return complain(&format!("ayeaye: {why}")),
-    };
-    let backend = match ayeaye::swap::Swap::at(&settings.backend) {
-        Ok(backend) => backend,
-        Err(why) => return complain(&format!("ayeaye: AYEAYE_LLAMA_SWAP: {why}")),
-    };
-    let mut smoke = match models::RealSmoke::new(&backend, cleanup) {
-        Ok(smoke) => smoke,
-        Err(why) => return complain(&format!("ayeaye: {why}")),
-    };
-    let carried = if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-        setup::carry_out(&plan, &run, Subprocess, &mut smoke, &setup::Tty, &stamp())
-    } else {
+    let carried = if !needs_model_backend(&plan) {
         setup::carry_out(
             &plan,
             &run,
             Subprocess,
-            &mut smoke,
-            &setup::Assumed(flags.yes),
+            &mut NoModels,
+            &setup::Tty,
             &stamp(),
         )
+    } else {
+        let cleanup = match models::cleanup_policy(&places.config_file) {
+            Ok(cleanup) => cleanup,
+            Err(why) => return complain(&format!("ayeaye: {why}")),
+        };
+        let settings = match models::settings(&places.config_file) {
+            Ok(settings) => settings,
+            Err(why) => return complain(&format!("ayeaye: {why}")),
+        };
+        let backend = match ayeaye::swap::Swap::at(&settings.backend) {
+            Ok(backend) => backend,
+            Err(why) => return complain(&format!("ayeaye: AYEAYE_LLAMA_SWAP: {why}")),
+        };
+        let mut smoke = match models::RealSmoke::new(&backend, cleanup) {
+            Ok(smoke) => smoke,
+            Err(why) => return complain(&format!("ayeaye: {why}")),
+        };
+        if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            setup::carry_out(&plan, &run, Subprocess, &mut smoke, &setup::Tty, &stamp())
+        } else {
+            setup::carry_out(
+                &plan,
+                &run,
+                Subprocess,
+                &mut smoke,
+                &setup::Assumed(flags.yes),
+                &stamp(),
+            )
+        }
     };
     let did = match carried {
         Ok(did) => did,
@@ -656,6 +671,22 @@ fn setup_verb(args: &[String]) -> ExitCode {
     match check(&captured, session.as_ref(), &places) {
         Report::Insecure => ExitCode::from(2),
         Report::Unfinished | Report::Fine => ExitCode::SUCCESS,
+    }
+}
+
+fn needs_model_backend(plan: &ayeaye_core::setup::Plan) -> bool {
+    plan.satellite.is_none()
+}
+
+struct NoModels;
+
+impl models::Smoke for NoModels {
+    fn models(&mut self) -> Result<Vec<String>, String> {
+        unreachable!("a satellite plan has no model steps")
+    }
+
+    fn run(&mut self, _role: ayeaye_core::model::Role, _model: &str) -> Result<String, String> {
+        unreachable!("a satellite plan has no model steps")
     }
 }
 
@@ -707,6 +738,16 @@ fn check(
     places: &setup::Places,
 ) -> Report {
     let bind = setup::effective(&places.config_file, "BIND", config::DEFAULT_BIND);
+    let peers = match config::Settings::peers(
+        config::env_then_file(&places.config_file),
+        nodename(&Subprocess),
+    ) {
+        Ok(peers) => peers,
+        Err(why) => {
+            eprintln!("ayeaye: {why}");
+            return Report::Unfinished;
+        }
+    };
     let asking = ayeaye::health::Asking {
         // Read the way the daemon reads it: the environment first, then the
         // file setup wrote, then the default — the same layers `serve` hands
@@ -754,6 +795,7 @@ fn check(
         .map(|name| name.trim().to_string())
         .filter(|name| !name.is_empty())
         .collect(),
+        peers: peers.peers(),
         runner: Subprocess,
     };
 
@@ -977,9 +1019,26 @@ fn stamp() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{layout, nodename, stamp, without_a_service_manager};
+    use super::{layout, needs_model_backend, nodename, stamp, without_a_service_manager};
     use ayeaye::service::{Outcome, Runner};
     use std::cell::RefCell;
+
+    #[test]
+    fn satellite_setup_never_opens_a_model_backend() {
+        let satellite = ayeaye_core::setup::Plan {
+            satellite: Some(ayeaye_core::setup::Satellite {
+                name: "desk".into(),
+                bind: "10.0.0.2".into(),
+                token: "shared".into(),
+            }),
+            ..Default::default()
+        };
+        assert!(!needs_model_backend(&satellite));
+        assert!(
+            needs_model_backend(&Default::default()),
+            "hub behavior stays put"
+        );
+    }
 
     /// A stand-in for `id`.
     struct Answers {
