@@ -1867,7 +1867,7 @@ function carKey(p){
   const question = p.state === 'blocked' && p.prompt
     ? Array.from(p.prompt.question).slice(0, 120).join('')
     : '';
-  return p.state + ' ' + question;
+  return p.state + '\x00' + question;
 }
 
 // The three things a driver can do with a prompt, worded from its risk
