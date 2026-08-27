@@ -37,6 +37,7 @@ pub mod service;
 pub mod session;
 pub mod setup;
 pub mod sha1;
+pub mod summary;
 pub mod tmux;
 pub mod transcript;
 pub mod vocab;

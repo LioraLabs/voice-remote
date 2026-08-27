@@ -167,6 +167,7 @@ async fn the_picker_answers_over_a_socket() {
             "ayeaye-58-no-such-converter".to_string(),
             ayeaye::swap::Swap::at("127.0.0.1:1").expect("an address nothing listens on"),
         )),
+        summaries: Arc::new(Mutex::new(ayeaye::overview::SummaryCache::new())),
         // This test never spawns, and a `None` store is the same guarantee
         // the `fits: None` above makes: nothing here writes into the state
         // of whoever is running the suite.

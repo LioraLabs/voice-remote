@@ -276,6 +276,7 @@ fn settings_on_port(port: u16) -> Settings {
         // history of whoever is running the suite.
         store: None,
         push: None,
+        summaries: Arc::new(Mutex::new(ayeaye::overview::SummaryCache::new())),
     }
 }
 

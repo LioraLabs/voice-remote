@@ -32,6 +32,11 @@ pub struct Card {
     pub last: String,
     /// The question the pane is stopped on, if it is stopped on one.
     pub prompt: Option<Prompt>,
+    /// One sentence this pane can be announced with, for a pane in a state
+    /// `crate::summary::announceable` says is worth speaking. `Card::of`
+    /// never sets it — the shell computes it afterwards, once, only for the
+    /// panes worth the cost, and mutates it in.
+    pub summary: Option<String>,
 }
 
 impl Card {
@@ -66,6 +71,7 @@ impl Card {
             age,
             last,
             prompt,
+            summary: None,
         }
     }
 }
@@ -120,7 +126,8 @@ fn card_object(card: &Card) -> String {
     format!(
         concat!(
             "{{\"id\":{},\"session\":{},\"window\":{},\"name\":{},\"cmd\":{},\"active\":{},",
-            "\"kind\":{},\"agent_id\":{},\"state\":{},\"age\":{},\"last\":{},\"prompt\":{}}}"
+            "\"kind\":{},\"agent_id\":{},\"state\":{},\"age\":{},\"last\":{},\"prompt\":{},",
+            "\"summary\":{}}}"
         ),
         json::string(&pane.id.qualified()),
         json::string(&pane.session),
@@ -140,6 +147,7 @@ fn card_object(card: &Card) -> String {
             Some(prompt) => prompt::object(prompt),
             None => "null".to_string(),
         },
+        named(card.summary.as_deref()),
     )
 }
 
@@ -321,9 +329,9 @@ mod tests {
             concat!(
                 r#"{"host":"desktop","panes":["#,
                 r#"{"id":"desktop/%1","session":"work","window":"1","name":"editor","cmd":"claude","active":false,"#,
-                r#""kind":"claude","agent_id":"abcd1234","state":"waiting","age":42,"last":"done — two bugs","prompt":null},"#,
+                r#""kind":"claude","agent_id":"abcd1234","state":"waiting","age":42,"last":"done — two bugs","prompt":null,"summary":null},"#,
                 r#"{"id":"desktop/%0","session":"work","window":"1","name":"editor","cmd":"sh","active":false,"#,
-                r#""kind":null,"agent_id":null,"state":null,"age":null,"last":"","prompt":null}"#,
+                r#""kind":null,"agent_id":null,"state":null,"age":null,"last":"","prompt":null,"summary":null}"#,
                 r#"],"voice":true}"#
             )
         );
@@ -337,7 +345,7 @@ mod tests {
         let text = body(&host(), &cards, false, None);
         assert!(
             text.contains(
-                r#""state":"blocked","age":null,"last":"","prompt":{"question":"Hook range?","options":[{"key":"1","label":"Yes"}]}"#
+                r#""state":"blocked","age":null,"last":"","prompt":{"question":"Hook range?","options":[{"key":"1","label":"Yes"}]},"summary":null"#
             ),
             "{text}"
         );

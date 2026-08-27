@@ -16,6 +16,7 @@ use ayeaye_core::peer::{BadName, HostName, Peer, Registry};
 
 use crate::dictate::Voice;
 use crate::fit::{Fits, STATE_FILE};
+use crate::overview::SummaryCache;
 use crate::session::Agents;
 use crate::tmux::Tmux;
 
@@ -85,6 +86,16 @@ pub struct Settings {
     pub store: Option<PathBuf>,
     /// Push subscriptions and the VAPID key, shared by the API and watcher.
     pub push: Option<Arc<Mutex<crate::push::Store>>>,
+    /// Each announceable pane's cached spoken summary. One cache per process,
+    /// like `pane_cache`: the overview poll is the only writer, keyed the way
+    /// the notification watcher's own dedup is — a pane plus its state, and
+    /// the question too while blocked; a waiting pane's last words play no
+    /// part in the key, so its cached sentence survives a last-words change
+    /// exactly as the notification watcher stays silent for it. A
+    /// re-announced state reuses the sentence instead of asking the model
+    /// again — and a cache miss now also carries a background `fill` in
+    /// flight, so a repeat poll for the same miss finds one already started.
+    pub summaries: Arc<Mutex<SummaryCache>>,
 }
 
 /// Why a configuration could not be resolved.
@@ -210,6 +221,7 @@ impl Settings {
                 .map(crate::push::Store::load)
                 .map(Mutex::new)
                 .map(Arc::new),
+            summaries: Arc::new(Mutex::new(SummaryCache::new())),
         })
     }
 

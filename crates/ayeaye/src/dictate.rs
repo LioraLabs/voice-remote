@@ -306,10 +306,12 @@ impl<B: Speech + Cleanup + Lists> Voice<B> {
         .await
     }
 
-    /// The backend, for a test that has something to ask it.
+    /// The backend, for whatever needs to talk to it directly.
     ///
-    /// `cfg(test)`-free because the integration suite is a separate crate and
-    /// cannot see a `#[cfg(test)]` item.
+    /// Started test-only — `cfg(test)`-free because the integration suite is
+    /// a separate crate and cannot see a `#[cfg(test)]` item — but
+    /// `overview::body` now clones it in production too, to hand a spawned
+    /// summary `fill` a backend of its own that outlives the request.
     pub fn backend(&self) -> &B {
         &self.backend
     }

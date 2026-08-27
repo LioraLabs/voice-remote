@@ -62,7 +62,10 @@ p256 = "0.13"
 rand_core = { version = "0.6", features = ["getrandom"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "process", "time", "sync"] }
+# `test-util` for `tokio::time::pause`/`advance`: the summary orchestrator's
+# ten-second model deadline is asserted against a mocked clock rather than a
+# real wait.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "process", "time", "sync", "test-util"] }
 # The suite builds request bodies containing paths and prompts full of quotes;
 # spelling those by hand in a format string is how a test asserts against a
 # body it did not send.
