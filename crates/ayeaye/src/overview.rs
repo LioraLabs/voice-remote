@@ -218,6 +218,10 @@ pub async fn body(settings: &Settings) -> String {
     // be a second answer to disagree with `/api/voice`.
     let capability = settings.voice.probe().await;
     let voice = capability.ok();
+    // Resolved once at startup into `Settings.notify_states` — the same
+    // value the watcher's own sweep acts on, so this can never answer with a
+    // set of states the watcher would disagree with.
+    let notify = &settings.notify_states;
     match cards(settings).await {
         Ok(mut cards) => {
             let model = capability
@@ -229,11 +233,11 @@ pub async fn body(settings: &Settings) -> String {
             // carry into that background task.
             let backend = settings.voice.backend().clone();
             summarize(&backend, model, &mut cards, &settings.summaries).await;
-            overview::body(here, &cards, voice, None)
+            overview::body(here, &cards, voice, notify, None)
         }
         Err(trouble) => {
             eprintln!("ayeaye: {trouble}");
-            overview::body(here, &[], voice, Some(&trouble.to_string()))
+            overview::body(here, &[], voice, notify, Some(&trouble.to_string()))
         }
     }
 }

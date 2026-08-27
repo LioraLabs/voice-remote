@@ -6,6 +6,7 @@
 //! [`load_token`] is the part that genuinely has to open a file, and it is the
 //! only part that does.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -13,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use ayeaye_core::http::hosts::AllowedHosts;
 use ayeaye_core::pane;
 use ayeaye_core::peer::{BadName, HostName, Peer, Registry};
+use ayeaye_core::session::status::State;
 
 use crate::dictate::Voice;
 use crate::fit::{Fits, STATE_FILE};
@@ -96,6 +98,13 @@ pub struct Settings {
     /// again — and a cache miss now also carries a background `fill` in
     /// flight, so a repeat poll for the same miss finds one already started.
     pub summaries: Arc<Mutex<SummaryCache>>,
+    /// The states a fresh notification sweep would fire on, resolved once at
+    /// startup from `AYEAYE_NOTIFY_STATES`/`AYEAYE_NOTIFY_EVERY`'s sibling
+    /// setting. `/api/overview`'s `notify` field reads this rather than
+    /// resolving the environment itself, so it can never disagree with the
+    /// watcher — both are built from the one `notify::Config::resolve` call
+    /// `main` makes at startup.
+    pub notify_states: BTreeSet<State>,
 }
 
 /// Why a configuration could not be resolved.
@@ -146,9 +155,14 @@ impl Settings {
     /// Resolve the settings from arguments, the environment, and a token the
     /// caller has already found.
     ///
-    /// `token`, `cliban` and `voice` arrive resolved, for the same reason:
-    /// finding them means reading a file and walking a PATH, and none of it is
-    /// a decision.
+    /// `token`, `cliban`, `voice` and `notify_states` arrive resolved, for the
+    /// same reason: finding them means reading a file, walking a PATH, or
+    /// reading the environment, and none of it is a decision this function
+    /// makes. `notify_states` in particular has to be the caller's own
+    /// `notify::Config::resolve` output — resolving it a second time in here
+    /// would give the watcher and this server two independent reads of the
+    /// same environment variable, free to disagree the moment one of them
+    /// changes.
     ///
     /// `env` is a lookup rather than `std::env` so this is a decision a test
     /// can drive. It is handed the *bare* name — `BIND`, `PORT` — and is
@@ -165,6 +179,7 @@ impl Settings {
         nodename: Option<String>,
         cliban: Cliban,
         voice: Arc<Voice>,
+        notify_states: BTreeSet<State>,
     ) -> Result<Settings, ConfigError> {
         let mut bind = env("BIND").unwrap_or_else(|| DEFAULT_BIND.to_string());
         let mut port = match env("PORT") {
@@ -222,6 +237,7 @@ impl Settings {
                 .map(Mutex::new)
                 .map(Arc::new),
             summaries: Arc::new(Mutex::new(SummaryCache::new())),
+            notify_states,
         })
     }
 
@@ -514,6 +530,13 @@ mod tests {
         list.iter().map(|arg| arg.to_string()).collect()
     }
 
+    /// The states a fresh sweep would fire on with nothing configured — what
+    /// every test here that does not care about notification states passes,
+    /// so `Settings` is never built with a field left to its type's default.
+    fn notify_states() -> super::BTreeSet<super::State> {
+        ayeaye_core::notify::wanted(ayeaye_core::notify::DEFAULT_STATES)
+    }
+
     fn resolve(
         list: &[&str],
         env: impl Fn(&str) -> Option<String>,
@@ -525,6 +548,7 @@ mod tests {
             Some("box".to_string()),
             super::Cliban::new("/nonexistent/cliban".to_string()),
             silent(),
+            notify_states(),
         )
     }
 
@@ -761,6 +785,7 @@ mod tests {
             Some("box".to_string()),
             super::Cliban::new("/nonexistent/cliban".to_string()),
             silent(),
+            notify_states(),
         )
         .expect("a named machine");
         assert_eq!(configured.peers.here().name().as_str(), "desktop");
@@ -776,6 +801,7 @@ mod tests {
             Some("box".to_string()),
             super::Cliban::new("/nonexistent/cliban".to_string()),
             silent(),
+            notify_states(),
         )
         .expect("an unnamed machine still has a nodename");
         assert_eq!(from_uname.peers.here().name().as_str(), "box");
@@ -789,6 +815,7 @@ mod tests {
             None,
             super::Cliban::new("/nonexistent/cliban".to_string()),
             silent(),
+            notify_states(),
         )
         .expect("a nameless machine");
         assert_eq!(anonymous.peers.here().name().as_str(), "localhost");
@@ -799,6 +826,7 @@ mod tests {
             Some("  ".to_string()),
             super::Cliban::new("/nonexistent/cliban".to_string()),
             silent(),
+            notify_states(),
         )
         .expect("a blank nodename is no nodename");
         assert_eq!(blank.peers.here().name().as_str(), "localhost");
@@ -854,6 +882,7 @@ mod tests {
             None,
             super::Cliban::new("/nonexistent/cliban".to_string()),
             silent(),
+            notify_states(),
         )
         .unwrap_err();
         assert_eq!(

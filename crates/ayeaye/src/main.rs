@@ -157,6 +157,12 @@ fn serve(args: &[String]) -> ExitCode {
         ayeaye::audio::CONVERTER.to_string(),
         backend,
     ));
+    // Resolved once, here, rather than separately by the server and by the
+    // watcher: both need the states a fresh sweep fires on, and two reads of
+    // `AYEAYE_NOTIFY_STATES` are two chances for `/api/overview`'s `notify`
+    // field and the watcher's own sweep to disagree about what counts as
+    // worth announcing.
+    let notify_config = ayeaye::notify::Config::resolve(|name| std::env::var(name).ok());
     // The environment first, then the settings file `ayeaye setup` owns, then
     // the defaults. The file layer is what `manual_instructions` promises with
     // "it reads the settings file by itself": the systemd unit injects the same
@@ -170,6 +176,7 @@ fn serve(args: &[String]) -> ExitCode {
         nodename(&Subprocess),
         cliban,
         voice,
+        notify_config.states().clone(),
     ) {
         Ok(settings) => settings,
         Err(why) => {
@@ -207,9 +214,8 @@ fn serve(args: &[String]) -> ExitCode {
         // consumed so a later start cannot restore it a second time.
         settings.fits.recover(&settings.tmux, &settings.peers).await;
         let settings = Arc::new(settings);
-        let notifications = ayeaye::notify::Config::resolve(|name| std::env::var(name).ok());
-        eprintln!("ayeaye: {}", notifications.describe());
-        ayeaye::notify::watcher(Arc::clone(&settings), notifications);
+        eprintln!("ayeaye: {}", notify_config.describe());
+        ayeaye::notify::watcher(Arc::clone(&settings), notify_config);
         if let Err(why) = server::serve(listener, settings).await {
             eprintln!("ayeaye: server stopped: {why}");
             return ExitCode::FAILURE;

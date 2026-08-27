@@ -973,7 +973,7 @@ mod tests {
     fn every_state_the_server_can_send_has_a_label() {
         let app = include_str!("../../../../share/app.html");
         let labels = app
-            .split("const label = {")
+            .split("const STATE_LABEL = {")
             .nth(1)
             .expect("the label table")
             .split("};")

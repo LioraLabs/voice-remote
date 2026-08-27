@@ -57,6 +57,15 @@ impl Config {
         }
     }
 
+    /// The states a fresh sweep would fire on.
+    ///
+    /// Shared with `/api/overview`'s `notify` field, so car mode announces on
+    /// the same transitions the push notifications do without a second walk
+    /// of the `AYEAYE_`/`VOICE_` prefixes this already resolved.
+    pub fn states(&self) -> &BTreeSet<State> {
+        &self.wanted
+    }
+
     /// One line for the startup journal: what fires, and where it goes.
     pub fn describe(&self) -> String {
         let mut states = self

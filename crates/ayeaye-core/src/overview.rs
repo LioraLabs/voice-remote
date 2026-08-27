@@ -7,6 +7,8 @@
 //! and what the body says — so the merge the daemon does inside `overview()`
 //! is a set of facts a test can hold without a machine.
 
+use std::collections::BTreeSet;
+
 use crate::json;
 use crate::peer::HostName;
 use crate::prompt::{self, Prompt};
@@ -98,12 +100,22 @@ pub fn order(cards: &mut [Card]) {
 
 /// The body `/api/overview` answers with.
 ///
-/// The daemon's `{"host": …, "panes": [...], "voice": …}`, one card per pane
-/// in the order [`order`] put them in. `failed` is `/api/panes`'s
-/// could-not-look field carried over rather than reinvented: the panel polls
-/// this and has to keep rendering, and what it must never do is show an empty
-/// list that means "nothing needs you" when the truth is "I could not look".
-pub fn body(host: &HostName, cards: &[Card], voice: bool, failed: Option<&str>) -> String {
+/// The daemon's `{"host": …, "panes": [...], "voice": …, "notify": [...]}`,
+/// one card per pane in the order [`order`] put them in. `notify` is the
+/// states a fresh sweep of the notification watcher would fire on — car mode
+/// announces on the same transitions the push notifications do, and the
+/// client has no other way to learn what `NOTIFY_STATES` was configured to.
+/// `failed` is `/api/panes`'s could-not-look field carried over rather than
+/// reinvented: the panel polls this and has to keep rendering, and what it
+/// must never do is show an empty list that means "nothing needs you" when
+/// the truth is "I could not look".
+pub fn body(
+    host: &HostName,
+    cards: &[Card],
+    voice: bool,
+    notify: &BTreeSet<State>,
+    failed: Option<&str>,
+) -> String {
     let mut body = format!("{{\"host\":{},\"panes\":[", json::string(host.as_str()));
     for (index, card) in cards.iter().enumerate() {
         if index > 0 {
@@ -111,12 +123,33 @@ pub fn body(host: &HostName, cards: &[Card], voice: bool, failed: Option<&str>) 
         }
         body.push_str(&card_object(card));
     }
-    body.push_str(&format!("],\"voice\":{voice}"));
+    body.push_str(&format!(
+        "],\"voice\":{voice},\"notify\":{}",
+        notify_array(notify)
+    ));
     if let Some(failed) = failed {
         body.push_str(&format!(",\"error\":{}", json::string(failed)));
     }
     body.push('}');
     body
+}
+
+/// `notify`'s state names, alphabetically rather than in `State`'s own
+/// declaration order — the same re-sort `ayeaye::notify::Config::describe`
+/// does on the same set, so the startup journal line and this field never
+/// name the same states in two different orders.
+fn notify_array(notify: &BTreeSet<State>) -> String {
+    let mut names: Vec<&str> = notify.iter().map(|state| state.as_str()).collect();
+    names.sort_unstable();
+    let mut out = String::from("[");
+    for (index, name) in names.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str(&json::string(name));
+    }
+    out.push(']');
+    out
 }
 
 /// One card, in the daemon's field order: the pane's own fields first, then
@@ -161,12 +194,19 @@ fn named(value: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::{Card, body, order};
     use crate::peer::{HostName, PaneId};
     use crate::prompt::{Choice, Prompt};
     use crate::session::Kind;
     use crate::session::status::{State, Status};
     use crate::tmux::Pane;
+
+    /// The default `NOTIFY_STATES`, as most tests here have no reason to vary.
+    fn notify() -> BTreeSet<State> {
+        BTreeSet::from([State::Blocked, State::Waiting])
+    }
 
     fn host() -> HostName {
         HostName::new("desktop").expect("a host name")
@@ -326,14 +366,14 @@ mod tests {
         with_prompt.last = "done — two bugs".to_string();
         let cards = vec![with_prompt, Card::of(pane("%0", "sh"), None, None)];
         assert_eq!(
-            body(&host(), &cards, true, None),
+            body(&host(), &cards, true, &notify(), None),
             concat!(
                 r#"{"host":"desktop","panes":["#,
                 r#"{"id":"desktop/%1","session":"work","window":"1","name":"editor","cmd":"claude","active":false,"#,
                 r#""kind":"claude","agent_id":"abcd1234","state":"waiting","age":42,"last":"done — two bugs","prompt":null,"summary":null},"#,
                 r#"{"id":"desktop/%0","session":"work","window":"1","name":"editor","cmd":"sh","active":false,"#,
                 r#""kind":null,"agent_id":null,"state":null,"age":null,"last":"","prompt":null,"summary":null}"#,
-                r#"],"voice":true}"#
+                r#"],"voice":true,"notify":["blocked","waiting"]}"#
             )
         );
     }
@@ -346,14 +386,17 @@ mod tests {
     #[test]
     fn a_blocked_card_carries_its_question() {
         let cards = vec![Card::of(pane("%1", "sh"), None, Some(question()))];
-        let text = body(&host(), &cards, false, None);
+        let text = body(&host(), &cards, false, &notify(), None);
         assert!(
             text.contains(
                 r#""state":"blocked","age":null,"last":"","prompt":{"question":"Hook range?","options":[{"key":"1","label":"Yes"}],"risk":"desk"},"summary":null"#
             ),
             "{text}"
         );
-        assert!(text.ends_with(r#""voice":false}"#), "{text}");
+        assert!(
+            text.ends_with(r#""voice":false,"notify":["blocked","waiting"]}"#),
+            "{text}"
+        );
     }
 
     // And a card whose prompt is recognized as safe: `risk` reads `voice`,
@@ -368,7 +411,7 @@ mod tests {
             }],
         };
         let cards = vec![Card::of(pane("%1", "sh"), None, Some(voice_prompt))];
-        let text = body(&host(), &cards, false, None);
+        let text = body(&host(), &cards, false, &notify(), None);
         assert!(text.contains(r#""risk":"voice""#), "{text}");
     }
 
@@ -377,8 +420,30 @@ mod tests {
     #[test]
     fn a_failed_look_says_so_rather_than_reading_as_nothing_needs_you() {
         assert_eq!(
-            body(&host(), &[], false, Some("no tmux on PATH")),
-            r#"{"host":"desktop","panes":[],"voice":false,"error":"no tmux on PATH"}"#
+            body(&host(), &[], false, &notify(), Some("no tmux on PATH")),
+            r#"{"host":"desktop","panes":[],"voice":false,"notify":["blocked","waiting"],"error":"no tmux on PATH"}"#
         );
+    }
+
+    // The field renders whatever states were passed in, sorted alphabetically
+    // rather than in `State`'s declaration order: `Working` sorts before
+    // `Blocked` there, but the body must not disagree with
+    // `Config::describe`'s startup line about which order the states read in.
+    #[test]
+    fn the_notify_field_renders_the_passed_states_sorted_alphabetically() {
+        let text = body(
+            &host(),
+            &[],
+            false,
+            &BTreeSet::from([State::Working, State::Blocked]),
+            None,
+        );
+        assert!(
+            text.ends_with(r#""notify":["blocked","working"]}"#),
+            "{text}"
+        );
+
+        let one = body(&host(), &[], false, &BTreeSet::from([State::Gone]), None);
+        assert!(one.ends_with(r#""notify":["gone"]}"#), "{one}");
     }
 }

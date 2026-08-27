@@ -463,6 +463,35 @@
       height:100%;border-radius:0;border:0;padding-top:env(safe-area-inset-top)}
     #fileBody{padding:10px;overflow:auto}.file-bar button{min-height:44px}
   }
+
+  /* ---- car mode ---------------------------------------------------------- */
+  /* Reduced to what is glanceable at arm's length in sunlight: current pane,
+     current state, one control. Everything that takes reading is unreachable
+     rather than merely small, so the class below hides it outright instead
+     of shrinking it. */
+  #car{display:none}
+  body.car header,body.car #notificationSetup,body.car #modes,
+  body.car #ov,body.car #out,body.car #tx,body.car #txask,
+  body.car footer{display:none}
+  body.car #car{
+    display:flex;flex-direction:column;flex:1;min-height:0;
+    padding:18px;gap:14px;text-align:center;
+  }
+  #carNotice{color:var(--muted);font-size:11.5px;margin:0}
+  #carLabel{font-size:15px;font-weight:650;overflow:hidden;
+            text-overflow:ellipsis;white-space:nowrap}
+  #carState{color:var(--muted);font-size:13px}
+  /* The one control: sized off the viewport rather than its content, so it
+     stays the dominant thing on screen in portrait and in landscape alike. */
+  #carTalk{
+    flex:1;width:100%;min-height:45vh;min-width:60vw;border:0;
+    border-radius:var(--r-l);background:var(--green);color:#16161e;
+    font-size:24px;font-weight:700;
+  }
+  #carTalk.rec{background:var(--red)}
+  #carTalk:disabled{background:var(--panel);color:var(--faint)}
+  #carLeave{align-self:center;border:0;background:none;color:var(--faint);
+            font-size:11px;text-decoration:underline;padding:8px}
 </style>
 </head>
 <body>
@@ -558,6 +587,14 @@
   </div>
 </footer>
 
+<div id="car">
+  <p id="carNotice">mount the phone, keep the app in front, and let the screen stay awake — car mode listens instead of showing text</p>
+  <div id="carLabel">…</div>
+  <div id="carState"></div>
+  <button id="carTalk" type="button" aria-label="tap and speak"></button>
+  <button id="carLeave" type="button">leave car mode</button>
+</div>
+
 <script>
 const $ = s => document.querySelector(s);
 let panes = [], sel = null, rec = null, chunks = [], busy = false, pollTimer = null;
@@ -569,6 +606,14 @@ function msg(t, err){
   // Feedback, not signage: a message describes the action that just
   // happened, so it retires on its own rather than narrating it forever.
   if(t) msgT = setTimeout(()=>{ m.textContent=''; m.className=''; }, 6000);
+  // Car mode's CSS hides this element outright, so every upstream failure
+  // that would otherwise only show up here -- mic blocked, no audio
+  // captured, a dictate error, a timeout, a network failure -- has to be
+  // spoken instead, or the driver hears the stop beep and then nothing.
+  // Guarded the way the overview poll guards its own call into car mode: a
+  // harness that only loads part of this page must not throw on a name it
+  // never defined.
+  if(err && t && typeof carObserve === 'function' && carMode) speak(t);
 }
 function connUI(ok, label){
   $('#dot').className = 'dot' + (ok ? ' live' : '');
@@ -1229,6 +1274,13 @@ function buildAsk(p, prompt){
 // line at once.
 const STALE_AFTER = 300;
 
+// One state's word for both the card grid and car mode's single line --
+// declared once, ahead of both, rather than as two copies that could drift
+// apart on the day somebody renames one of them.
+const STATE_LABEL = {working:'working', running:'tool running',
+                      waiting:'waiting on you', delegating:'agents working',
+                      blocked:'needs you', gone:'gone'};
+
 async function loadOverview(){
   let d;
   try{
@@ -1239,6 +1291,10 @@ async function loadOverview(){
   catch(e){ return; }
   if(!d || !Array.isArray(d.panes)) return;
   if('voice' in d) setVoice(d.voice);
+  // Car mode reads the same overview poll everyone else does; the hook is a
+  // no-op outside car mode, and guarded so a harness that only loads part of
+  // this page never trips over a name it did not define.
+  if(typeof carObserve === 'function') carObserve(d);
   const box = $('#ovlist'); box.innerHTML = '';
   d.panes.forEach(p=>{
     const el = document.createElement('div');
@@ -1251,10 +1307,7 @@ async function loadOverview(){
     el.setAttribute('role', p.prompt ? 'group' : 'button');
     el.setAttribute('aria-label', 'open ' + paneLabel(p));
     const agent = `<span class="badge">${esc(p.kind || 'shell')}</span>`;
-    const label = {working:'working', running:'tool running',
-                   waiting:'waiting on you', delegating:'agents working',
-                   blocked:'needs you', gone:'gone'};
-    const st = p.state ? `<span class="st ${esc(p.state)}"><i></i>${label[p.state]||esc(p.state)}</span>` : '';
+    const st = p.state ? `<span class="st ${esc(p.state)}"><i></i>${STATE_LABEL[p.state]||esc(p.state)}</span>` : '';
     // The badge already names the agent; repeating the pane command next to
     // it says the same thing twice.
     const cmd = p.cmd && p.cmd !== p.kind
@@ -1719,6 +1772,261 @@ window.addEventListener('resize', ()=>{
 window.addEventListener('pagehide', releaseFit);
 window.addEventListener('pageshow', ()=>{ if(mode==='term') autoFit(); });
 
+// ---- car mode -------------------------------------------------------------
+// A phone mounted on a dash, driver not reading it: the whole page reduces
+// to one label, one state word and one big button, and answers back out
+// loud instead of with text. `?car=1` turns it on, `?car=0` turns it off,
+// and either choice is remembered — a link is the only thing anyone should
+// ever have to type twice.
+const CAR_KEY = 'ayeaye-car';
+
+function carStored(){
+  try{ return localStorage.getItem(CAR_KEY) === '1'; }
+  catch(e){ return false; }              // no storage, no memory: default off
+}
+function carPersist(on){
+  try{
+    if(on) localStorage.setItem(CAR_KEY, '1');
+    else localStorage.removeItem(CAR_KEY);
+  }catch(e){ /* nothing to remember with, and nothing to do about that */ }
+}
+
+const carParams = new URLSearchParams(location.search);
+let carMode = carParams.has('car') ? carParams.get('car') === '1' : carStored();
+if(carParams.has('car')) carPersist(carMode);
+
+function carApply(){
+  document.body.classList.toggle('car', carMode);
+}
+carApply();
+
+function carLeave(){
+  carMode = false;
+  carPersist(false);
+  carApply();
+  // Nothing should keep driving the screen, or keep claiming car mode in the
+  // URL, once the driver has explicitly stepped out of it.
+  try{ carLock?.release(); }catch(e){ /* already released, or never granted */ }
+  try{
+    const url = new URL(location.href);
+    url.searchParams.delete('car');
+    history.replaceState(null, '', url);
+  }catch(e){ /* a stripped-down eval context with no History/URL API */ }
+}
+$('#carLeave').onclick = carLeave;
+
+// cues and speech: two tones the driver can tell apart without looking,
+// higher for "it's listening", lower for "it stopped". The AudioContext is
+// made lazily, on the first tap, because a browser that let a page start
+// making sound before any gesture touched it would be a worse feature than
+// this one.
+const CAR_BEEP_START = 880, CAR_BEEP_STOP = 440;
+let carAudio = null;
+function beep(freq){
+  try{
+    carAudio = carAudio || new AudioContext();
+    const osc = carAudio.createOscillator(), gain = carAudio.createGain();
+    osc.frequency.value = freq;
+    gain.gain.value = 0.2;
+    osc.connect(gain); gain.connect(carAudio.destination);
+    osc.start(); osc.stop(carAudio.currentTime + 0.15);
+  }catch(e){ /* no WebAudio, no cue -- not worth failing the recording over */ }
+}
+
+// Queue only, never cancel: an announcement waiting behind this one is meant
+// to be heard, not clipped by whatever speaks next.
+function speak(text){
+  if(!text || !('speechSynthesis' in window)) return;
+  try{ speechSynthesis.speak(new SpeechSynthesisUtterance(text)); }
+  catch(e){ /* no speech synthesis here -- nothing said, nothing broken */ }
+}
+
+// Announcements mirror the daemon's own notify::key/changes exactly, so car
+// mode is never noisier than the push notifications the user already tuned
+// via `notify`. `carSeen` holds each qualified pane id's last key -- its
+// state, plus the first 120 *characters* of the prompt's question while
+// blocked (Array.from so a multi-byte character counts once, matching
+// Rust's chars().take(120) rather than a UTF-16 code unit count). A pane
+// with no state (a plain shell) never gets a key, and a pane missing from a
+// poll drops out of `carSeen` so its id coming back later seeds afresh --
+// the same amnesia notify::changes relies on for a restart.
+let carSeen = {};
+function carKey(p){
+  if(!p.state) return null;
+  const question = p.state === 'blocked' && p.prompt
+    ? Array.from(p.prompt.question).slice(0, 120).join('')
+    : '';
+  return p.state + ' ' + question;
+}
+
+// The three things a driver can do with a prompt, worded from its risk
+// verdict. Desk-class prompts, and any risk value this page has never heard
+// of, get the same closed-off phrasing -- silence must never be mistaken
+// for "handled" just because the app didn't recognize the verdict.
+function carRiskPhrase(risk){
+  if(risk === 'voice') return 'you can answer now.';
+  if(risk === 'confirm') return 'you can answer after confirming.';
+  return 'this needs the desk — nothing to answer while driving.';
+}
+
+// Same agent-naming precedence as the daemon's own notify::message: kind
+// names the agent where the transcript resolved one, the raw command where
+// it didn't (empty cmd still falls through to "agent"). The sentence chain
+// extends notify::message's own -- which never reads summary -- with a
+// summary ahead of it: summary beats the raw question beats the last
+// transcript line beats a plain "waiting" fallback.
+function carAnnounce(p){
+  const who = p.kind || (p.cmd ? p.cmd : 'agent');
+  const sentence = p.summary || (p.prompt && p.prompt.question) || p.last || 'is waiting for you';
+  let text = `${who} in ${p.session}:${p.window} — ${sentence}`;
+  if(p.prompt) text += ' ' + carRiskPhrase(p.prompt.risk);
+  speak(text);
+}
+
+// The transition sweep: a pane is announced only when it HAD a previous key,
+// that key changed, and the new state is one this poll's `notify` array
+// carries. First sight of an id records silently -- entering car mode over
+// an already-blocked board says nothing, and neither does a reconnect. Dedup
+// is by identity (state + question) alone, never by summary text, so a
+// summary maturing from the template to the model's sentence under the same
+// question stays silent while a second question in the same blocked pane is
+// heard. `speak` is the only thing that ever queues an utterance, and its
+// own speechSynthesis queue is the serialization -- nothing here cancels.
+function carSweep(d){
+  const notify = Array.isArray(d.notify) ? d.notify : [];
+  const fresh = {};
+  for(const p of d.panes){
+    const key = carKey(p);
+    if(key === null) continue;
+    const was = carSeen[p.id];
+    if(was !== undefined && was !== key && notify.includes(p.state)) carAnnounce(p);
+    fresh[p.id] = key;
+  }
+  carSeen = fresh;
+}
+
+// current pane and capture: the label and state word above the button, and
+// the button's own text and class, are both decided by one render each so
+// there is exactly one place that gets to say what the driver sees.
+let carPane = null, carSending = false;
+
+// The server already sorts the pane that most needs you first; car mode just
+// follows that lead -- except while a capture is in flight, where switching
+// would orphan either the recording in progress or the send it just
+// triggered, and the driver's next words would post to a pane they never
+// addressed. `busy` is load-bearing here and not redundant with `rec`: the
+// recorder clears `rec` the instant it stops, but `busy` stays set through
+// the whole `/api/dictate` round trip that follows, and without it a poll
+// landing in exactly that gap would retarget mid-word. `carPane` itself is
+// left untouched for the same span, not just skipped for `sel` -- so the
+// label and state keep showing the pane the words are actually headed to
+// rather than jumping to whatever the board sorts first next. The transition
+// sweep runs before any of that, on every poll regardless of capture state:
+// an announcement is about what just happened on the board, not about which
+// pane is currently in view, so skipping it mid-capture would announce a
+// transition late (on the next poll after capture clears) or, if the state
+// had already moved on by then, not at all.
+function carObserve(d){
+  if(!carMode || !d || !Array.isArray(d.panes)) return;
+  carSweep(d);
+  if(rec || busy || carSending) return;
+  carPane = d.panes[0] || null;
+  if(carPane) sel = carPane.id;
+  carRender();
+}
+
+function carRender(){
+  if(!carPane){
+    $('#carLabel').textContent = 'no agents';
+    $('#carState').textContent = '';
+  }else{
+    $('#carLabel').textContent = paneLabel(carPane);
+    $('#carState').textContent = STATE_LABEL[carPane.state] || carPane.state || '';
+  }
+  carTalkRender();
+}
+
+// The capture target's own text and class, decided in one place: idle,
+// mid-recording, transcribing, voice unavailable, or not yet known. Reusing
+// this from both `carRender` and the click handler is what makes the busy
+// (transcribing) state visible on the button itself rather than a silent
+// no-op for a tap it ignores.
+function carTalkRender(){
+  const talk = $('#carTalk');
+  talk.classList.remove('rec');
+  if(!carPane){
+    talk.textContent = '…';
+    talk.disabled = true;
+  }else if(busy){
+    talk.textContent = 'thinking…';
+    talk.disabled = true;
+  }else if(rec){
+    talk.textContent = 'recording';
+    talk.classList.add('rec');
+    talk.disabled = false;
+  }else if(!voiceOK){
+    talk.textContent = 'voice off';
+    talk.disabled = true;
+  }else{
+    talk.textContent = 'talk';
+    talk.disabled = false;
+  }
+}
+// Blind-safe from the first frame: nothing is known about the board yet, so
+// the target says so and stays disabled rather than inviting a tap before
+// the first overview poll has said what pane it would even go to.
+carTalkRender();
+
+// The same trigger as #talk, just an oversized one -- car mode hides the
+// footer, so this is the only way in while driving. The cue and the `.rec`
+// class follow the recorder's actual outcome rather than assuming one:
+// `startRec` sets `rec` only once `getUserMedia` has actually granted the
+// microphone, so awaiting it before cueing means a blocked mic never leaves
+// the button lying red for a recording that never started -- its own
+// failure path now speaks the refusal instead, through `msg`.
+$('#carTalk').onclick = async () => {
+  if(busy) return;
+  if(rec){
+    beep(CAR_BEEP_STOP);
+    stopRec();
+  }else{
+    await startRec();
+    if(rec) beep(CAR_BEEP_START);
+  }
+  carTalkRender();
+};
+
+// What `sendClip` hands dictated text to instead of the draft, in car mode:
+// there is nobody to review it against a screen, so it goes straight to the
+// pane and the outcome is spoken rather than shown. `origin:"voice"` is
+// load-bearing -- it is what makes the server apply its risk gate to a
+// hands-free send, and this must never be sent without it.
+async function carSend(text){
+  if(!text || !sel) return speak('failed');
+  carSending = true;
+  try{
+    const r = await fetch('/api/send', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({pane:sel, text, enter:true, origin:'voice'})});
+    if(r.ok){ speak('sent'); return; }
+    const d = await r.json().catch(()=>({}));
+    speak(r.status===403 && d.error ? d.error : 'failed');
+  }catch(e){ speak('failed'); }
+  finally{ carSending = false; carTalkRender(); }
+}
+
+// screen awake: a screen that locks mid-drive is one the driver has to pick
+// the phone up to unlock -- the exact thing car mode exists to avoid.
+let carLock = null;
+async function carWakeLock(){
+  if(!carMode || !navigator.wakeLock) return;
+  try{ carLock = await navigator.wakeLock.request('screen'); }
+  catch(e){ /* not granted -- the request itself is the best this can do */ }
+}
+carWakeLock();
+document.addEventListener('visibilitychange', ()=>{
+  if(carMode && !document.hidden) carWakeLock();
+});
+
 // ---- recording ------------------------------------------------------------
 async function startRec(){
   let stream;
@@ -1778,6 +2086,9 @@ async function sendClip(blob){
                           {method:'POST', body:blob, signal:ctl.signal});
     const d = await r.json();
     if(d.error){ msg(d.error, true); }
+    // Car mode has no review step: the driver cannot read a draft, so the
+    // dictated text goes straight to the pane and the outcome is spoken.
+    else if(carMode){ carSend(d.final); }
     else{
       $('#draft').value = d.final;
       $('#draft').classList.add('show');

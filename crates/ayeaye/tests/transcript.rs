@@ -28,6 +28,7 @@ fn settings(what: &str) -> ayeaye::config::Settings {
             "ayeaye-46-no-such-converter".to_string(),
             ayeaye::swap::Swap::at("127.0.0.1:1").expect("an address nothing listens on"),
         )),
+        ayeaye_core::notify::wanted(ayeaye_core::notify::DEFAULT_STATES),
     )
     .expect("settings a test can drive");
     settings.tmux = common::nowhere(what);

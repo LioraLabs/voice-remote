@@ -278,6 +278,11 @@ fn settings_with(port: u16, cliban: &str) -> Settings {
         store: None,
         push: None,
         summaries: Arc::new(Mutex::new(ayeaye::overview::SummaryCache::new())),
+        // The default a fresh sweep fires on with nothing configured — the
+        // same default `ayeaye::notify::Config::resolve` falls back to, so
+        // the overview's own assertion of it stays hermetic no matter what
+        // is set in the environment the suite happens to run under.
+        notify_states: ayeaye_core::notify::wanted(ayeaye_core::notify::DEFAULT_STATES),
     }
 }
 
@@ -686,6 +691,11 @@ async fn the_overview_answers_with_the_real_pane_and_voice() {
         "{body}"
     );
     assert!(body.contains(r#"],"voice":"#), "{body}");
+    // The states a fresh sweep of the notification watcher would fire on,
+    // defaulting to what `ayeaye::notify::Config::resolve` does when nothing
+    // configures `NOTIFY_STATES`: the phone has no other way to learn what it
+    // should announce on.
+    assert!(body.contains(r#""notify":["blocked","waiting"]"#), "{body}");
 }
 
 // AYEAYE-42 — anything that could write is gated whatever it names, which is
