@@ -1996,12 +1996,161 @@ $('#carTalk').onclick = async () => {
   carTalkRender();
 };
 
-// What `sendClip` hands dictated text to instead of the draft, in car mode:
-// there is nobody to review it against a screen, so it goes straight to the
-// pane and the outcome is spoken rather than shown. `origin:"voice"` is
-// load-bearing -- it is what makes the server apply its risk gate to a
-// hands-free send, and this must never be sent without it.
+// The closed answer grammar: an utterance arriving at a permission prompt is
+// matched against that prompt's own numbered options instead of typed into
+// it, because transcription in a moving car is unreliable enough that a
+// near-miss must never be resolved by guessing. Only what's spelled out
+// below ever resolves -- a confusable neighbor ('go' for "no", 'do' for
+// "two", and everything else outside these sets) simply isn't in the
+// grammar, so it falls through to no match, the same outcome as an utterance
+// that names both an affirmative and a negative token at once.
+const CAR_NUMBER_WORDS = ['zero','one','two','three','four','five','six','seven','eight','nine'];
+const CAR_ORDINAL_WORDS = ['zeroth','first','second','third','fourth','fifth','sixth','seventh','eighth','ninth'];
+const CAR_YES_WORDS = ['yes','confirm','approve','affirmative'];
+const CAR_NO_WORDS = ['no','cancel','stop','negative'];
+
+function carNormalize(text){
+  return (text || '').toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
+}
+function carFirstWord(text){
+  return carNormalize(text).split(' ')[0] || '';
+}
+function carNumberFromWord(word){
+  if(/^[0-9]+$/.test(word)) return Number(word);
+  const cardinal = CAR_NUMBER_WORDS.indexOf(word);
+  if(cardinal > 0) return cardinal;
+  const ordinal = CAR_ORDINAL_WORDS.indexOf(word);
+  if(ordinal > 0) return ordinal;
+  return null;
+}
+
+// Pure and side-effect-free on purpose: every form below is decided by the
+// return value alone, with nothing to stub or observe around it.
+function carMatch(text, options){
+  const words = carNormalize(text).split(' ').filter(Boolean);
+  if(words.length === 0) return null;
+
+  // A number is the whole utterance, optionally led by "option"/"number" --
+  // "two", "option two", "number 3". A number beyond the option list is a
+  // real answer to a question nobody asked, not a guess at a nearby one.
+  let numberWords = words;
+  if(words.length === 2 && (words[0] === 'option' || words[0] === 'number')) numberWords = [words[1]];
+  if(numberWords.length === 1){
+    const n = carNumberFromWord(numberWords[0]);
+    if(n !== null) return (n >= 1 && n <= options.length) ? options[n - 1] : null;
+  }
+
+  // Affirmative and negative are read from the whole utterance's vocabulary,
+  // not just its first word -- which is what catches "yes no" as the
+  // ambiguity it is, rather than letting whichever word came first win.
+  const hasYes = words.some(w => CAR_YES_WORDS.includes(w));
+  const hasNo = words.some(w => CAR_NO_WORDS.includes(w));
+  if(hasYes && hasNo) return null;
+  if(hasYes) return options.find(o => carFirstWord(o.label) === 'yes') || null;
+  if(hasNo) return options.find(o => carFirstWord(o.label) === 'no') || null;
+  return null;
+}
+
+// One place that words the re-ask, the same way `carRiskPhrase` is the one
+// place that words a verdict. A count past nine has no word form here -- the
+// digit reads out fine on its own.
+function carReaskPhrase(options){
+  const top = options.length;
+  const word = (top >= 1 && top <= 9) ? CAR_NUMBER_WORDS[top] : String(top);
+  return `say a number from one to ${word}, yes, or no`;
+}
+
+// `confirm`-class prompts get a second turn before anything sends: the
+// matched option is parked here rather than acted on, with the pane and key
+// copied onto the hold itself at hold time -- never read back off `carPane`
+// when the second reply lands -- so a board retarget between the two
+// utterances can never redirect the send to a pane the driver never heard
+// read back.
+let carHeld = null;
+
+// Silence must never be mistaken for permission: an unconfirmed hold gives
+// up on its own, out loud, after a span long enough for a genuine pause but
+// short enough that nobody keeps believing an agent is still unblocked on
+// the strength of a reply that was never actually confirmed. A named
+// function rather than an inline callback, so a test can call it directly
+// to stand in for the real fifteen seconds of silence. `.unref()` -- absent
+// in a browser, hence the `?.` -- just keeps a pending hold from being a
+// reason a process stays alive; it changes nothing about when the timer
+// itself fires.
+function carExpire(){
+  carHeld = null;
+  speak('expired');
+}
+
+function carHold(opt){
+  const timer = setTimeout(carExpire, 15000);
+  timer.unref?.();
+  carHeld = {pane: carPane.id, key: opt.key, label: opt.label, timer};
+  speak(`${opt.label}. say yes to confirm, or no to cancel.`);
+}
+
+// The one place that ever posts an answer to `/api/answer`, shared by an
+// immediate `voice` match and a `confirm` hold's second reply -- so the two
+// can never drift in how a 403's body or a network failure gets spoken.
+async function carPress(pane, key){
+  carSending = true;
+  try{
+    const r = await fetch('/api/answer', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({pane, key, origin: 'voice'})});
+    if(r.ok){ speak('sent'); return; }
+    const d = await r.json().catch(()=>({}));
+    speak(r.status===403 && d.error ? d.error : 'failed');
+  }catch(e){ speak('failed'); }
+  finally{ carSending = false; carTalkRender(); }
+}
+
+// The grammar and risk routing for a prompt that's already up. Desk-class
+// prompts, and any verdict this page has never heard of, are refused before
+// the grammar is even consulted -- no utterance completes one, so there's
+// nothing to parse for. A match under `voice` is spoken back as it's sent,
+// informationally; one utterance completes the interaction.
+async function carAnswer(text){
+  const risk = carPane.prompt.risk;
+  if(risk !== 'voice' && risk !== 'confirm') return speak(carRiskPhrase(risk));
+
+  const options = carPane.prompt.options || [];
+  const opt = carMatch(text, options);
+  if(!opt) return speak(carReaskPhrase(options));
+  if(risk === 'confirm') return carHold(opt);
+
+  speak(`answering ${opt.key}: ${opt.label}`);
+  return carPress(carPane.id, opt.key);
+}
+
+// What `sendClip` hands dictated text to, in car mode. A held confirmation
+// is settled first, ahead of everything else here: its timer is cleared the
+// moment a reply arrives, and the hold itself is cleared before the fetch
+// below is even started, so neither a re-entrant utterance racing the fetch
+// nor a slow or thrown response can leave a stale hold around to answer
+// twice or answer late. An utterance naming an affirmative and no negative
+// confirms and sends the option that was read back; a negative, one naming
+// both, an unrecognized one, or an empty one all cancel just as easily --
+// cancellation was never meant to be harder to say than confirmation.
+//
+// With no hold pending, a prompt already up routes through the closed
+// answer grammar above instead, so this only still posts straight to the
+// pane when there's nothing to answer. There is nobody to review either
+// outcome against a screen, so both are spoken rather than shown.
+// `origin:"voice"` is load-bearing on both paths -- it is what makes the
+// server apply its risk gate to a hands-free send, and this must never be
+// sent without it.
 async function carSend(text){
+  if(carHeld){
+    clearTimeout(carHeld.timer);
+    const held = carHeld;
+    carHeld = null;
+    const words = carNormalize(text).split(' ').filter(Boolean);
+    const hasYes = words.some(w => CAR_YES_WORDS.includes(w));
+    const hasNo = words.some(w => CAR_NO_WORDS.includes(w));
+    if(hasYes && !hasNo) return carPress(held.pane, held.key);
+    return speak('cancelled');
+  }
+  if(carPane && carPane.prompt) return carAnswer(text);
   if(!text || !sel) return speak('failed');
   carSending = true;
   try{

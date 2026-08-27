@@ -441,6 +441,430 @@ if(spoken.length !== 1 || spoken[0] !== 'failed')
     ));
 }
 
+// Shared setup for every carSend case that has a prompt up: the DOM stub,
+// car mode on via `?car=1` (`carObserve` is a no-op otherwise), empty
+// storage, `P()` for building pane objects, and whatever fetch stub the
+// case needs (a recording stub, `no_fetch_js()`, a 403, or a throw).
+fn car_answer_setup(fetch_stub: &str) -> String {
+    format!(
+        "{}\n{}\n{}\n{}\n{}\n",
+        dom_stub(),
+        location_js("?car=1"),
+        storage_js(None),
+        fetch_stub,
+        pane_helper_js()
+    )
+}
+
+// The claude- and codex-shaped option lists the grammar cases below answer
+// against, defined once in JS so both a digit/word/ordinal number and an
+// affirmative/negative direction can be exercised on each shape, plus
+// `setPrompt`, which is how every case below puts a pane at a prompt.
+// `carPane` is declared with `let` inside the car-mode block itself, so it
+// is a binding private to that block's own scope -- assigning to a
+// same-named identifier from outside it (as directly setting `carPane =`
+// in these assertions would) only creates an unrelated global, invisible to
+// the closures under test. Routing through `carObserve`, itself part of
+// that scope, is what actually reaches it -- the same seam
+// `car_observe_follows_the_top_pane_except_mid_capture` above already uses.
+const CAR_ANSWER_OPTION_LISTS: &str = r#"
+const claudeOptions = [
+  {key:'1', label:'Yes'},
+  {key:'2', label:"Yes, and don't ask again for this session"},
+  {key:'3', label:"No, and tell Claude what to do differently"},
+];
+const codexOptions = [
+  {key:'1', label:'Yes, proceed'},
+  {key:'2', label:'No, keep as is'},
+];
+function setPrompt(options, risk){
+  carObserve({panes: [P('p', 'blocked', {prompt: {question: 'q', options, risk}})]});
+}
+"#;
+
+// Every grammar form the spec requires -- digit, number word, ordinal, an
+// "option"/"number"-prefixed number, and the affirmative/negative
+// vocabularies resolving to the first matching label -- routed through
+// `carSend` and landing on `/api/answer`, never `/api/send`, with the
+// outcome spoken informationally before "sent".
+#[test]
+fn car_answer_grammar_forms_post_to_answer_with_the_matched_key() {
+    let setup = car_answer_setup(
+        r#"
+const fetchCalls = [];
+const fetch = async (url, opts) => {
+  fetchCalls.push({url, opts});
+  return { ok: true, status: 200, json: async () => ({}) };
+};
+"#,
+    );
+    run(wrap(
+        &setup,
+        &format!(
+            r#"
+{CAR_ANSWER_OPTION_LISTS}
+async function expectAnswer(options, utterance, expectedKey, expectedLabel){{
+  setPrompt(options, 'voice');
+  fetchCalls.length = 0;
+  spoken.length = 0;
+  await carSend(utterance);
+  if(fetchCalls.length !== 1)
+    throw new Error('expected exactly one fetch for ' + JSON.stringify(utterance) + ', got ' + fetchCalls.length);
+  if(fetchCalls[0].url !== '/api/answer')
+    throw new Error('carAnswer posted to the wrong endpoint for ' + utterance + ': ' + fetchCalls[0].url);
+  const body = JSON.parse(fetchCalls[0].opts.body);
+  if(body.pane !== 'p' || body.key !== expectedKey || body.origin !== 'voice')
+    throw new Error('wrong /api/answer body for ' + JSON.stringify(utterance) + ': ' + fetchCalls[0].opts.body);
+  if(spoken.length !== 2)
+    throw new Error('expected a read-back then "sent" for ' + utterance + ', got ' + JSON.stringify(spoken));
+  if(!spoken[0].includes(expectedKey) || !spoken[0].includes(expectedLabel))
+    throw new Error('the read-back did not name the chosen option for ' + utterance + ': ' + spoken[0]);
+  if(spoken[1] !== 'sent')
+    throw new Error('expected "sent" spoken for ' + utterance + ', got ' + JSON.stringify(spoken));
+}}
+
+// digit, word, ordinal, option-prefixed number
+await expectAnswer(claudeOptions, '1', '1', 'Yes');
+await expectAnswer(claudeOptions, 'one', '1', 'Yes');
+await expectAnswer(claudeOptions, 'first', '1', 'Yes');
+await expectAnswer(claudeOptions, 'option two', '2', "Yes, and don't ask again for this session");
+await expectAnswer(claudeOptions, 'number 3', '3', 'No, and tell Claude what to do differently');
+// affirmative / negative -> first matching label
+await expectAnswer(claudeOptions, 'yes', '1', 'Yes');
+await expectAnswer(claudeOptions, 'confirm', '1', 'Yes');
+await expectAnswer(claudeOptions, 'no', '3', 'No, and tell Claude what to do differently');
+await expectAnswer(claudeOptions, 'negative', '3', 'No, and tell Claude what to do differently');
+// the same forms against a differently shaped (2-option) list
+await expectAnswer(codexOptions, '2', '2', 'No, keep as is');
+await expectAnswer(codexOptions, 'second', '2', 'No, keep as is');
+await expectAnswer(codexOptions, 'yes', '1', 'Yes, proceed');
+await expectAnswer(codexOptions, 'no', '2', 'No, keep as is');
+"#
+        ),
+    ));
+}
+
+// Everything outside the closed grammar -- empty text, a number past the
+// option list, an open-ended sentence, the two confusable neighbors the spec
+// calls out by name, and an utterance naming both directions at once -- gets
+// a re-ask that names the valid range, and never touches the network:
+// `no_fetch_js()` makes any stray fetch call fail the test outright.
+#[test]
+fn car_answer_reasks_without_a_fetch_when_the_grammar_does_not_match() {
+    let setup = car_answer_setup(no_fetch_js());
+    run(wrap(
+        &setup,
+        &format!(
+            r#"
+{CAR_ANSWER_OPTION_LISTS}
+setPrompt(claudeOptions, 'voice');
+const reask = 'say a number from one to three, yes, or no';
+const utterances = ['', 'nine', 'please go ahead and help me out here', 'go', 'do', 'yes no'];
+for(const utterance of utterances){{
+  spoken.length = 0;
+  await carSend(utterance);
+  if(spoken.length !== 1 || spoken[0] !== reask)
+    throw new Error('expected a re-ask for ' + JSON.stringify(utterance) + ', got ' + JSON.stringify(spoken));
+}}
+"#
+        ),
+    ));
+}
+
+// A desk-class verdict, and any verdict this page has never heard of, are
+// refused aloud before the grammar is even consulted -- no fetch, no matter
+// what was said.
+#[test]
+fn car_answer_refuses_desk_and_unrecognized_risk_with_no_fetch() {
+    let setup = car_answer_setup(no_fetch_js());
+    run(wrap(
+        &setup,
+        &format!(
+            r#"
+{CAR_ANSWER_OPTION_LISTS}
+const deskPhrase = 'this needs the desk — nothing to answer while driving.';
+for(const risk of ['desk', 'made-up']){{
+  setPrompt(claudeOptions, risk);
+  spoken.length = 0;
+  await carSend('yes');
+  if(spoken.length !== 1 || spoken[0] !== deskPhrase)
+    throw new Error('expected the desk phrase for risk ' + risk + ', got ' + JSON.stringify(spoken));
+}}
+"#
+        ),
+    ));
+}
+
+// The server's refusal on `/api/answer` is spoken verbatim, the same as it
+// is on `/api/send`.
+#[test]
+fn car_answer_speaks_the_servers_refusal_on_403() {
+    let setup = car_answer_setup(
+        r#"
+const fetch = async () => ({ ok: false, status: 403,
+  json: async () => ({error: 'desk-only: this prompt cannot be answered by voice'}) });
+"#,
+    );
+    run(wrap(
+        &setup,
+        &format!(
+            r#"
+{CAR_ANSWER_OPTION_LISTS}
+setPrompt(claudeOptions, 'voice');
+await carSend('yes');
+if(spoken.length !== 2 || spoken[1] !== 'desk-only: this prompt cannot be answered by voice')
+  throw new Error('a 403 refusal should be spoken verbatim, got ' + JSON.stringify(spoken));
+"#
+        ),
+    ));
+}
+
+// A thrown fetch -- the network simply not answering -- is just "failed",
+// the same as it is on `/api/send`.
+#[test]
+fn car_answer_speaks_failed_on_a_network_error() {
+    let setup = car_answer_setup("const fetch = async () => { throw new Error('offline'); };\n");
+    run(wrap(
+        &setup,
+        &format!(
+            r#"
+{CAR_ANSWER_OPTION_LISTS}
+setPrompt(claudeOptions, 'voice');
+await carSend('yes');
+if(spoken.length !== 2 || spoken[1] !== 'failed')
+  throw new Error('a network failure should speak "failed", got ' + JSON.stringify(spoken));
+"#
+        ),
+    ));
+}
+
+// `confirm`-class prompts route the match to the hold skeleton: the
+// read-back is spoken, and the skeleton is structurally incapable of
+// sending -- `no_fetch_js()` fails the test outright if it ever tried.
+#[test]
+fn car_answer_confirm_risk_speaks_a_readback_and_never_sends() {
+    let setup = car_answer_setup(no_fetch_js());
+    run(wrap(
+        &setup,
+        &format!(
+            r#"
+{CAR_ANSWER_OPTION_LISTS}
+setPrompt(claudeOptions, 'confirm');
+await carSend('yes');
+if(spoken.length !== 1) throw new Error('expected exactly one read-back, got ' + JSON.stringify(spoken));
+if(!spoken[0].includes('Yes')) throw new Error('the read-back did not name the matched option: ' + spoken[0]);
+"#
+        ),
+    ));
+}
+
+// The full confirm cycle: the first utterance only reads back (naming the
+// option, plus how to confirm and how to cancel) and sends nothing; the
+// second affirmative utterance is what actually posts the held answer,
+// exactly once, to `/api/answer`.
+#[test]
+fn car_confirm_holds_then_a_second_affirmative_sends_the_held_answer() {
+    let setup = car_answer_setup(
+        r#"
+const fetchCalls = [];
+const fetch = async (url, opts) => {
+  fetchCalls.push({url, opts});
+  return { ok: true, status: 200, json: async () => ({}) };
+};
+"#,
+    );
+    run(wrap(
+        &setup,
+        &format!(
+            r#"
+{CAR_ANSWER_OPTION_LISTS}
+setPrompt(claudeOptions, 'confirm');
+await carSend('2');
+if(fetchCalls.length !== 0) throw new Error('the first utterance must not send, got ' + fetchCalls.length + ' fetch calls');
+if(spoken.length !== 1) throw new Error('expected exactly one read-back, got ' + JSON.stringify(spoken));
+if(!spoken[0].includes("Yes, and don't ask again for this session"))
+  throw new Error('the read-back did not name the chosen option: ' + spoken[0]);
+if(!spoken[0].toLowerCase().includes('yes') || !spoken[0].toLowerCase().includes('no'))
+  throw new Error('the read-back did not say how to confirm and how to cancel: ' + spoken[0]);
+
+await carSend('yes');
+if(fetchCalls.length !== 1) throw new Error('the second affirmative should post exactly once, got ' + fetchCalls.length);
+if(fetchCalls[0].url !== '/api/answer') throw new Error('the held answer posted to the wrong endpoint: ' + fetchCalls[0].url);
+const body = JSON.parse(fetchCalls[0].opts.body);
+if(body.pane !== 'p' || body.key !== '2' || body.origin !== 'voice')
+  throw new Error('wrong /api/answer body for the held send: ' + fetchCalls[0].opts.body);
+if(spoken[spoken.length - 1] !== 'sent')
+  throw new Error('expected "sent" spoken after the held answer posted, got ' + JSON.stringify(spoken));
+"#
+        ),
+    ));
+}
+
+// A negative reply cancels the hold aloud, sends nothing, and clears the
+// hold outright: a later utterance is parsed afresh through the grammar --
+// holding the newly matched option again -- rather than being read as
+// another reply to the answer that was just cancelled.
+#[test]
+fn car_confirm_hold_cancels_on_a_negative_reply_and_a_later_utterance_parses_afresh() {
+    let setup = car_answer_setup(no_fetch_js());
+    run(wrap(
+        &setup,
+        &format!(
+            r#"
+{CAR_ANSWER_OPTION_LISTS}
+setPrompt(claudeOptions, 'confirm');
+await carSend('2');
+spoken.length = 0;
+await carSend('no');
+if(spoken.length !== 1 || spoken[0] !== 'cancelled')
+  throw new Error('a negative reply should cancel, got ' + JSON.stringify(spoken));
+
+spoken.length = 0;
+await carSend('2');
+if(spoken.length !== 1) throw new Error('a later match should hold again, got ' + JSON.stringify(spoken));
+if(!spoken[0].includes("Yes, and don't ask again for this session"))
+  throw new Error('the later hold did not read back the freshly matched option: ' + spoken[0]);
+carExpire(); // release the timer this second hold armed, rather than leave it pending
+"#
+        ),
+    ));
+}
+
+// Cancellation is not just what a negative says -- anything outside the
+// grammar (a confusable neighbor, an open sentence, silence) cancels just as
+// easily, because a driver should never have to get the cancel word exactly
+// right to avoid an answer being sent.
+#[test]
+fn car_confirm_hold_cancels_on_an_unrecognized_reply() {
+    let setup = car_answer_setup(no_fetch_js());
+    run(wrap(
+        &setup,
+        &format!(
+            r#"
+{CAR_ANSWER_OPTION_LISTS}
+setPrompt(claudeOptions, 'confirm');
+await carSend('1');
+spoken.length = 0;
+await carSend('go');
+if(spoken.length !== 1 || spoken[0] !== 'cancelled')
+  throw new Error('an unrecognized reply should cancel just as a negative one does, got ' + JSON.stringify(spoken));
+"#
+        ),
+    ));
+}
+
+// A held answer nobody confirms expires on its own, audibly, and never
+// sends -- and a "yes" arriving after that has nothing left to confirm: it
+// re-enters the grammar and holds the yes-labelled option fresh, rather
+// than reaching back for the answer that already expired.
+#[test]
+fn car_confirm_hold_expires_audibly_and_never_sends() {
+    let setup = car_answer_setup(no_fetch_js());
+    run(wrap(
+        &setup,
+        &format!(
+            r#"
+{CAR_ANSWER_OPTION_LISTS}
+setPrompt(claudeOptions, 'confirm');
+await carSend('1');
+spoken.length = 0;
+carExpire();
+if(spoken.length !== 1 || !spoken[0].includes('expired'))
+  throw new Error('expiry should be spoken and include "expired", got ' + JSON.stringify(spoken));
+
+spoken.length = 0;
+await carSend('yes');
+if(spoken.length !== 1) throw new Error('an expired hold should not send on a later "yes", got ' + JSON.stringify(spoken));
+if(!spoken[0].includes('Yes')) throw new Error('the later "yes" should hold the yes-labelled option again: ' + spoken[0]);
+"#
+        ),
+    ));
+}
+
+// The pane and key a hold sends to are pinned at hold time: a board
+// retarget between the two utterances (the same kind `carObserve` performs
+// on every poll) must not redirect the send to whatever pane is current by
+// the time the second reply lands.
+#[test]
+fn car_confirm_hold_pins_the_pane_at_hold_time_against_a_later_retarget() {
+    let setup = car_answer_setup(
+        r#"
+const fetchCalls = [];
+const fetch = async (url, opts) => {
+  fetchCalls.push({url, opts});
+  return { ok: true, status: 200, json: async () => ({}) };
+};
+"#,
+    );
+    run(wrap(
+        &setup,
+        &format!(
+            r#"
+{CAR_ANSWER_OPTION_LISTS}
+carObserve({{panes: [P('a', 'blocked', {{prompt: {{question: 'q', options: claudeOptions, risk: 'confirm'}}}})]}});
+await carSend('1');
+if(fetchCalls.length !== 0) throw new Error('the first utterance must not send');
+
+carObserve({{panes: [P('b', 'blocked', {{prompt: {{question: 'q2', options: codexOptions, risk: 'voice'}}}})]}});
+
+await carSend('yes');
+if(fetchCalls.length !== 1) throw new Error('the second affirmative should still post exactly once');
+const body = JSON.parse(fetchCalls[0].opts.body);
+if(body.pane !== 'a') throw new Error('the held send followed the retarget instead of staying pinned to the original pane: ' + fetchCalls[0].opts.body);
+if(body.key !== '1') throw new Error('the held send did not use the key pinned at hold time: ' + fetchCalls[0].opts.body);
+"#
+        ),
+    ));
+}
+
+// The server's refusal on a confirmed held send is spoken verbatim, the
+// same as an immediate `voice` answer's -- `carPress` is the same code path
+// either way.
+#[test]
+fn car_confirm_hold_speaks_the_servers_refusal_on_403_after_confirming() {
+    let setup = car_answer_setup(
+        r#"
+const fetch = async () => ({ ok: false, status: 403,
+  json: async () => ({error: 'desk-only: this prompt cannot be answered by voice'}) });
+"#,
+    );
+    run(wrap(
+        &setup,
+        &format!(
+            r#"
+{CAR_ANSWER_OPTION_LISTS}
+setPrompt(claudeOptions, 'confirm');
+await carSend('1');
+spoken.length = 0;
+await carSend('yes');
+if(spoken.length !== 1 || spoken[0] !== 'desk-only: this prompt cannot be answered by voice')
+  throw new Error('a 403 refusal on the held send should be spoken verbatim, got ' + JSON.stringify(spoken));
+"#
+        ),
+    ));
+}
+
+// A thrown fetch on a confirmed held send is just "failed", never reported
+// as sent when delivery could not be confirmed.
+#[test]
+fn car_confirm_hold_speaks_failed_on_a_network_error_after_confirming() {
+    let setup = car_answer_setup("const fetch = async () => { throw new Error('offline'); };\n");
+    run(wrap(
+        &setup,
+        &format!(
+            r#"
+{CAR_ANSWER_OPTION_LISTS}
+setPrompt(claudeOptions, 'confirm');
+await carSend('1');
+spoken.length = 0;
+await carSend('yes');
+if(spoken.length !== 1 || spoken[0] !== 'failed')
+  throw new Error('a network failure on the held send should speak "failed", got ' + JSON.stringify(spoken));
+"#
+        ),
+    ));
+}
+
 // the current pane follows the server's ordering, except while a
 // recording or a send is already in flight, and an empty overview disables
 // the target instead of aiming it at nothing.
