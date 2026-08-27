@@ -2319,10 +2319,15 @@ async function carSend(text){
     return speak('cancelled');
   }
   if(carPane && carPane.prompt) return carAnswer(text);
-  if(!text || !sel) return speak('failed');
+  // One identity for the whole send: the pane the gate above consulted is
+  // the pane the words go to and the pane the queue entry is keyed against.
+  // `sel` is deliberately not read here -- it can point elsewhere (a fresh
+  // spawn, a closed pane's reset) while carPane is still what the driver
+  // has been hearing.
+  if(!text || !carPane) return speak('failed');
   carSending = true;
   try{
-    const entry = {pane: sel, text, promptKey: carPane ? carKey(carPane) : null,
+    const entry = {pane: carPane.id, text, promptKey: carKey(carPane),
       expiresAt: Date.now() + CAR_REPLY_TTL_MS};
     if(await carAttemptDelivery(entry) === 'offline'){
       carQueue.push(entry);
@@ -2484,10 +2489,12 @@ function carAmbiguousQuestion(matches){
 }
 
 // An affirmative reply to the read-back, matched on the normalized leading
-// word(s) only -- "go ahead now" and "do it please" both count.
-const CAR_AFFIRM = ['yes','yeah','yep','sure','confirm','go ahead','go','start','do it'];
+// word(s) only -- "do it please" counts. The 'go'/'go ahead'/'start' family
+// is deliberately absent: a misheard "no" comes back as "go", and confirming
+// the opposite of what was said is worse than cancelling.
+const CAR_AFFIRM = ['yes','yeah','yep','sure','confirm','do it'];
 function carAffirmative(text){
-  const norm = text.trim().toLowerCase().replace(/[^a-z0-9 ]+/g, '').replace(/\s+/g, ' ').trim();
+  const norm = carNormalize(text);
   return CAR_AFFIRM.some(p => norm === p || norm.startsWith(p + ' '));
 }
 

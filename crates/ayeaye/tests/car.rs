@@ -362,14 +362,17 @@ if($('#carTalk').disabled) throw new Error('the target should be tappable again 
 }
 
 // dictation lands straight on the pane in car mode: no draft, no
-// review, just the outcome spoken back.
+// review, just the outcome spoken back. The pane it lands on is carPane --
+// the one the driver has been hearing -- established the only way a test
+// can reach it, through carObserve.
 #[test]
 fn car_send_posts_to_send_with_voice_origin_and_speaks_sent_on_ok() {
     let setup = format!(
-        "{}\n{}\n{}\n{}\n",
+        "{}\n{}\n{}\n{}\n{}\n",
         dom_stub(),
-        location_js(""),
+        location_js("?car=1"),
         storage_js(None),
+        pane_helper_js(),
         r#"
 const fetchCalls = [];
 const fetch = async (url, opts) => {
@@ -381,7 +384,7 @@ const fetch = async (url, opts) => {
     run(wrap(
         &setup,
         r#"
-sel = 'pane-1';
+carObserve({panes: [P('pane-1', 'working')], notify: []});
 await carSend('turn left at the light');
 if(fetchCalls.length !== 1) throw new Error('carSend did not call fetch exactly once');
 if(fetchCalls[0].url !== '/api/send') throw new Error('carSend posted to the wrong endpoint');
@@ -399,10 +402,11 @@ if(spoken.length !== 1 || spoken[0] !== 'sent')
 #[test]
 fn car_send_speaks_the_servers_refusal_on_403() {
     let setup = format!(
-        "{}\n{}\n{}\n{}\n",
+        "{}\n{}\n{}\n{}\n{}\n",
         dom_stub(),
-        location_js(""),
+        location_js("?car=1"),
         storage_js(None),
+        pane_helper_js(),
         r#"
 const fetch = async () => ({ ok: false, status: 403,
   json: async () => ({error: 'desk-only: this prompt cannot be answered by voice'}) });
@@ -411,7 +415,7 @@ const fetch = async () => ({ ok: false, status: 403,
     run(wrap(
         &setup,
         r#"
-sel = 'pane-1';
+carObserve({panes: [P('pane-1', 'working')], notify: []});
 await carSend('yes approve');
 if(spoken.length !== 1 || spoken[0] !== 'desk-only: this prompt cannot be answered by voice')
   throw new Error('a 403 refusal should be spoken verbatim, got ' + JSON.stringify(spoken));
@@ -425,16 +429,17 @@ if(spoken.length !== 1 || spoken[0] !== 'desk-only: this prompt cannot be answer
 #[test]
 fn car_send_speaks_queued_on_a_network_error() {
     let setup = format!(
-        "{}\n{}\n{}\n{}\n",
+        "{}\n{}\n{}\n{}\n{}\n",
         dom_stub(),
-        location_js(""),
+        location_js("?car=1"),
         storage_js(None),
+        pane_helper_js(),
         "const fetch = async () => { throw new Error('offline'); };\n"
     );
     run(wrap(
         &setup,
         r#"
-sel = 'pane-1';
+carObserve({panes: [P('pane-1', 'working')], notify: []});
 await carSend('anything');
 if(spoken.length !== 1 || spoken[0] !== 'queued — will send when connected.')
   throw new Error('a network failure should speak the queued phrase, got ' + JSON.stringify(spoken));
@@ -2359,11 +2364,12 @@ if(sel !== 'pane-9') throw new Error('sel did not become the returned pane, got 
 #[test]
 fn a_non_affirmative_reply_cancels_and_a_later_dictation_falls_back_to_send() {
     let setup = format!(
-        "{}\n{}\n{}\n{}\n{}\nlet agent = 'claude';\n",
+        "{}\n{}\n{}\n{}\n{}\n{}\nlet agent = 'claude';\n",
         dom_stub(),
         location_js("?car=1"),
         storage_js(None),
         timer_stub_js(),
+        pane_helper_js(),
         r#"
 const fetchCalls = [];
 const fetch = async (url, opts) => {
@@ -2385,7 +2391,8 @@ await carDictated('no, never mind');
 if(spoken[spoken.length - 1] !== 'cancelled')
   throw new Error('a non-affirmative reply should speak "cancelled", got ' + JSON.stringify(spoken));
 if(fetchCalls.some(c => c.url === '/api/spawn')) throw new Error('cancellation must not spawn');
-sel = 'pane-1';
+rec = null;   // the mic has fully stopped
+carObserve({panes: [P('pane-1', 'working')], notify: []});
 await carDictated('hello pane');
 const sendCalls = fetchCalls.filter(c => c.url === '/api/send');
 if(sendCalls.length !== 1) throw new Error('a dictation after cancellation should fall back to carSend, got ' + JSON.stringify(fetchCalls));
@@ -2436,6 +2443,121 @@ await carDictated('toolkit fix another thing');
 await carDictated('yes');
 if(spoken[spoken.length - 1] !== 'failed to start the agent')
   throw new Error('a thrown spawn fetch should be spoken as a failure, got ' + JSON.stringify(spoken));
+"#,
+    ));
+}
+
+// One identity for the whole promptless send: in the spawn-confirm window,
+// `sel` already points at the fresh pane the spawn returned while `carPane`
+// is still the pane the driver has been hearing -- a dictation there must
+// gate on, target, and (when the link is down) queue against carPane, never
+// sel. The queued entry carrying carPane's own id and key is what lets the
+// reconnect flush deliver it instead of falsely cancelling on a cross-pane
+// promptKey.
+#[test]
+fn car_send_targets_and_queues_against_car_pane_when_sel_has_moved_to_a_fresh_spawn() {
+    let setup = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}\nlet agent = 'claude';\n",
+        dom_stub(),
+        location_js("?car=1"),
+        storage_js(None),
+        timer_stub_js(),
+        pane_helper_js(),
+        r#"
+let sendOnline = true;
+const fetchCalls = [];
+const fetch = async (url, opts) => {
+  if(String(url).startsWith('/api/projects'))
+    return { ok: true, status: 200, json: async () => ({projects: [{dir: '/home/p/toolkit', short: '~/p/toolkit', session: null, exists: true}]}) };
+  if(url === '/api/spawn')
+    return { ok: true, status: 200, json: async () => ({pane: 'pane-9', session: 'sess-3', created: 'window', agent: 'claude'}) };
+  if(url === '/api/send'){
+    if(!sendOnline) throw new Error('offline');   // an attempt the link ate is not a delivery
+    fetchCalls.push({url, opts});
+    return { ok: true, status: 200, json: async () => ({}) };
+  }
+  throw new Error('unexpected fetch: ' + url);
+};
+"#
+    );
+    run(wrap(
+        &setup,
+        r#"
+const pane = P('pane-1', 'working');
+carObserve({panes: [pane], notify: []});
+if(sel !== 'pane-1') throw new Error('setup: carObserve did not target pane-1');
+
+await $('#carNew').onclick();
+await carDictated('toolkit fix the login bug');
+await carDictated('yes');
+rec = null;   // the mic has fully stopped
+if(sel !== 'pane-9') throw new Error('setup: the spawn did not move sel to the returned pane');
+
+// the divergence window: no poll accepted since the spawn, so carPane is
+// still pane-1 while sel says pane-9
+await carSend('hello from the road');
+let sends = fetchCalls.filter(c => c.url === '/api/send');
+if(sends.length !== 1) throw new Error('expected exactly one direct send, got ' + sends.length);
+if(JSON.parse(sends[0].opts.body).pane !== 'pane-1')
+  throw new Error('the direct send must target carPane, not sel: ' + sends[0].opts.body);
+
+// same window, link down: the queued entry must carry carPane's id and key
+sendOnline = false;
+await carSend('queued from the road');
+if(spoken[spoken.length - 1] !== 'queued — will send when connected.')
+  throw new Error('the offline send should speak the queued phrase, got ' + JSON.stringify(spoken));
+sendOnline = true;
+await carObserve({panes: [pane], notify: []});
+sends = fetchCalls.filter(c => c.url === '/api/send');
+if(spoken.includes('reply cancelled — the prompt changed.'))
+  throw new Error('the queued reply was falsely cancelled by a cross-pane pane id or promptKey');
+if(sends.length !== 2) throw new Error('the reconnect flush should deliver the queued reply, got ' + (sends.length - 1) + ' deliveries');
+const queued = JSON.parse(sends[1].opts.body);
+if(queued.pane !== 'pane-1' || queued.text !== 'queued from the road')
+  throw new Error('the queued entry must carry carPane\'s own id: ' + sends[1].opts.body);
+if(spoken[spoken.length - 1] !== 'sent')
+  throw new Error('the delivered queued reply should speak "sent", got ' + JSON.stringify(spoken));
+"#,
+    ));
+}
+
+// A misheard "no" comes back from dictation as "go" -- so the 'go'/'go
+// ahead'/'start' family must not affirm the spawn read-back: each cancels
+// exactly like any other non-affirmative reply, posting nothing, and a real
+// affirmative afterward still spawns.
+#[test]
+fn go_and_start_do_not_affirm_the_spawn_read_back_but_a_real_affirmative_still_does() {
+    let setup = format!(
+        "{}\n{}\n{}\n{}\n{}\nlet agent = 'claude';\n",
+        dom_stub(),
+        location_js("?car=1"),
+        storage_js(None),
+        timer_stub_js(),
+        spawn_fetch_js(
+            r#"{projects: [{dir: '/home/p/toolkit', short: '~/p/toolkit', session: null, exists: true}]}"#,
+            r#"{ ok: true, status: 200, json: async () => ({pane: 'p1', session: 's1', created: 'window', agent: 'claude'}) }"#,
+        )
+    );
+    run(wrap(
+        &setup,
+        r#"
+for(const reply of ['go', 'go ahead', 'start']){
+  rec = null;   // the mic has fully stopped between rounds
+  await $('#carNew').onclick();
+  await carDictated('toolkit fix the thing');
+  await carDictated(reply);
+  if(spoken[spoken.length - 1] !== 'cancelled')
+    throw new Error(JSON.stringify(reply) + ' should cancel at the read-back, got ' + JSON.stringify(spoken[spoken.length - 1]));
+  if(fetchCalls.some(c => c.url === '/api/spawn'))
+    throw new Error(JSON.stringify(reply) + ' must not affirm the spawn read-back');
+}
+rec = null;   // the mic has fully stopped between rounds
+await $('#carNew').onclick();
+await carDictated('toolkit fix the thing');
+await carDictated('yes please');
+const spawnCalls = fetchCalls.filter(c => c.url === '/api/spawn');
+if(spawnCalls.length !== 1)
+  throw new Error('a real affirmative should still spawn exactly once, got ' + spawnCalls.length);
 "#,
     ));
 }
@@ -2563,11 +2685,12 @@ if(beepFreqs.length !== beepsBeforeCap) throw new Error('the cap played a cue fo
 #[test]
 fn car_new_with_a_refused_microphone_does_not_arm_the_spawn_flow() {
     let setup = format!(
-        "{}\nfunction startRec(){{ startRecCalls++; }}\n{}\n{}\n{}\n{}\n",
+        "{}\nfunction startRec(){{ startRecCalls++; }}\n{}\n{}\n{}\n{}\n{}\n",
         dom_stub(),
         location_js("?car=1"),
         storage_js(None),
         timer_stub_js(),
+        pane_helper_js(),
         r#"
 const fetchCalls = [];
 const fetch = async (url, opts) => {
@@ -2586,7 +2709,7 @@ if(beepFreqs.length !== 0) throw new Error('a refused microphone must not cue "l
 if(timers.length !== 0) throw new Error('a refused microphone must not register a cap timer');
 if($('#carNew').classList.contains('rec')) throw new Error('a refused microphone must not paint #carNew red');
 
-sel = 'pane-1';
+carObserve({panes: [P('pane-1', 'working')], notify: []});
 await carDictated('some words');
 const sendCalls = fetchCalls.filter(c => c.url === '/api/send');
 if(sendCalls.length !== 1)
