@@ -419,10 +419,11 @@ if(spoken.length !== 1 || spoken[0] !== 'desk-only: this prompt cannot be answer
     ));
 }
 
-// any other failure, including the network simply not answering,
-// is just "failed" -- there is no error object to read from safely.
+// the link simply not answering is no longer "failed" -- a reply composed
+// during a gap is queued and retried, not dropped, so the driver hears
+// "queued" instead.
 #[test]
-fn car_send_speaks_failed_on_a_network_error() {
+fn car_send_speaks_queued_on_a_network_error() {
     let setup = format!(
         "{}\n{}\n{}\n{}\n",
         dom_stub(),
@@ -435,8 +436,602 @@ fn car_send_speaks_failed_on_a_network_error() {
         r#"
 sel = 'pane-1';
 await carSend('anything');
-if(spoken.length !== 1 || spoken[0] !== 'failed')
-  throw new Error('a network failure should speak "failed", got ' + JSON.stringify(spoken));
+if(spoken.length !== 1 || spoken[0] !== 'queued — will send when connected.')
+  throw new Error('a network failure should speak the queued phrase, got ' + JSON.stringify(spoken));
+"#,
+    ));
+}
+
+// Setup shared by the reply-queue tests below: the DOM/storage/pane-P()
+// stub, car mode already on (they all drive the queue through carObserve),
+// and a caller-supplied fetch stub standing in for the flaky link.
+fn car_queue_setup(fetch_js: &str) -> String {
+    format!(
+        "{}\n{}\n{}\n{}\n{}\n",
+        dom_stub(),
+        location_js("?car=1"),
+        storage_js(None),
+        pane_helper_js(),
+        fetch_js
+    )
+}
+
+fn car_queue_setup_with_fake_clock(start: i64, fetch_js: &str) -> String {
+    format!(
+        "let __now = {start}; Date.now = () => __now;\n{}",
+        car_queue_setup(fetch_js)
+    )
+}
+
+// queued for real: a network rejection on carSend delivers nothing and
+// speaks the queued phrase exactly once; the next fresh carObserve, with the
+// link back up and the same promptless pane still in the same state,
+// delivers exactly one POST carrying the original pane id, text, enter:true
+// and origin:'voice', and speaks "sent". Only the promptless dictated-chat
+// path ever queues -- a pane with a prompt up routes through the answer
+// grammar instead.
+#[test]
+fn car_send_queues_on_network_rejection_then_delivers_on_the_next_fresh_observe() {
+    let setup = car_queue_setup(
+        r#"
+let online = false;
+const fetchCalls = [];
+const fetch = async (url, opts) => {
+  if(!online) throw new Error('offline');
+  fetchCalls.push({url, opts});
+  return { ok: true, status: 200, json: async () => ({}) };
+};
+"#,
+    );
+    run(wrap(
+        &setup,
+        r#"
+const pane = P('pane-1', 'working');
+carObserve({panes: [pane], notify: []});
+if(sel !== 'pane-1') throw new Error('setup: carObserve did not target pane-1');
+
+await carSend('turn left at the light');
+if(fetchCalls.length !== 0) throw new Error('an offline carSend must not deliver anything, got ' + fetchCalls.length + ' calls');
+if(spoken.length !== 1 || spoken[0] !== 'queued — will send when connected.')
+  throw new Error('an offline carSend should speak the queued phrase exactly once, got ' + JSON.stringify(spoken));
+
+online = true;
+await carObserve({panes: [pane], notify: []});
+if(fetchCalls.length !== 1) throw new Error('the next fresh observe should deliver the queued reply exactly once, got ' + fetchCalls.length + ' calls');
+if(fetchCalls[0].url !== '/api/send') throw new Error('the queued reply posted to the wrong endpoint');
+const body = JSON.parse(fetchCalls[0].opts.body);
+if(body.pane !== 'pane-1' || body.text !== 'turn left at the light' || body.enter !== true || body.origin !== 'voice')
+  throw new Error('the queued reply sent the wrong body: ' + fetchCalls[0].opts.body);
+if(spoken.length !== 2 || spoken[1] !== 'sent')
+  throw new Error('the delivered queued reply should speak "sent", got ' + JSON.stringify(spoken));
+"#,
+    ));
+}
+
+// two replies composed during the same gap deliver in the order they were
+// queued once the link comes back.
+#[test]
+fn car_send_two_queued_replies_deliver_in_order_on_reconnect() {
+    let setup = car_queue_setup(
+        r#"
+let online = false;
+const fetchCalls = [];
+const fetch = async (url, opts) => {
+  if(!online) throw new Error('offline');
+  fetchCalls.push({url, opts});
+  return { ok: true, status: 200, json: async () => ({}) };
+};
+"#,
+    );
+    run(wrap(
+        &setup,
+        r#"
+const pane = P('pane-1', 'working');
+carObserve({panes: [pane], notify: []});
+
+await carSend('first');
+await carSend('second');
+if(fetchCalls.length !== 0) throw new Error('nothing should deliver while offline, got ' + fetchCalls.length + ' calls');
+if(spoken.length !== 2 || spoken[0] !== 'queued — will send when connected.' || spoken[1] !== 'queued — will send when connected.')
+  throw new Error('both offline sends should speak the queued phrase once each, got ' + JSON.stringify(spoken));
+
+online = true;
+await carObserve({panes: [pane], notify: []});
+if(fetchCalls.length !== 2) throw new Error('both queued replies should have delivered, got ' + fetchCalls.length + ' calls');
+if(JSON.parse(fetchCalls[0].opts.body).text !== 'first') throw new Error('the first queued reply did not deliver first');
+if(JSON.parse(fetchCalls[1].opts.body).text !== 'second') throw new Error('the second queued reply did not deliver second');
+if(spoken.length !== 4 || spoken[2] !== 'sent' || spoken[3] !== 'sent')
+  throw new Error('both deliveries should speak "sent" in order, got ' + JSON.stringify(spoken));
+"#,
+    ));
+}
+
+// A poll failure landing while a flush's own delivery fetch is still in
+// flight must not race that delivery: the in-flight entry gets exactly one
+// terminal utterance (never "expired" and then "sent"), and an entry queued
+// behind it is neither lost nor misidentified when the delivered entry is
+// finally removed. The delivery fetch is a promise this test controls by
+// hand (`releaseFirst`), so the race is driven deterministically rather than
+// by timing.
+#[test]
+fn car_link_down_racing_an_in_flight_flush_does_not_double_speak_or_drop_the_next_entry() {
+    let setup = car_queue_setup_with_fake_clock(
+        1_000_000,
+        r#"
+let online = false;
+let hangNext = false;
+let releaseFirst;
+const firstGate = new Promise(resolve => { releaseFirst = resolve; });
+let attempts = 0;
+const fetchCalls = [];
+const fetch = async (url, opts) => {
+  attempts++;
+  if(!online) throw new Error('offline');
+  if(hangNext){ hangNext = false; await firstGate; }
+  fetchCalls.push({url, opts});
+  return { ok: true, status: 200, json: async () => ({}) };
+};
+"#,
+    );
+    run(wrap(
+        &setup,
+        r#"
+const pane = P('pane-1', 'working');
+carObserve({panes: [pane], notify: []}, __now);
+
+await carSend('first');
+__now += 1000;
+await carSend('second');
+if(spoken.length !== 2 || spoken[0] !== 'queued — will send when connected.' || spoken[1] !== 'queued — will send when connected.')
+  throw new Error('setup: both sends should have queued while offline, got ' + JSON.stringify(spoken));
+
+const attemptsBeforeFlush = attempts;
+online = true;
+hangNext = true;
+// Kick off the flush without awaiting it -- its first delivery attempt hangs
+// on firstGate, exactly like a fetch that has not resolved yet.
+const flush = carObserve({panes: [pane], notify: []}, __now);
+if(attempts !== attemptsBeforeFlush + 1) throw new Error('setup: the flush should have started its first delivery attempt');
+
+// The clock crosses the in-flight entry's TTL (queued at __now-1000, so its
+// expiresAt is __now-1000+120000) but not the second entry's (queued at
+// __now, expiresAt __now+120000) -- and a poll failure lands right in the
+// middle of the hung delivery.
+__now += 119001;
+carLinkDown();
+if(spoken.length !== 3 || spoken[2] !== 'connection lost.')
+  throw new Error('setup: the gap itself should still be announced, got ' + JSON.stringify(spoken));
+
+releaseFirst();
+await flush;
+
+if(fetchCalls.length !== 2) throw new Error('both entries should have been attempted once the hang cleared, got ' + fetchCalls.length);
+if(JSON.parse(fetchCalls[0].opts.body).text !== 'first') throw new Error('the in-flight entry was not delivered first');
+if(JSON.parse(fetchCalls[1].opts.body).text !== 'second') throw new Error('the entry behind it was not delivered second');
+if(spoken.length !== 5 || spoken[3] !== 'sent' || spoken[4] !== 'sent')
+  throw new Error('the in-flight entry and the one behind it should each get exactly one terminal utterance ("sent"), no expired-then-sent double-speak, got ' + JSON.stringify(spoken));
+"#,
+    ));
+}
+
+// a queued reply that outlives CAR_REPLY_TTL_MS (120000ms) is discarded and
+// spoken as expired rather than delivered late -- covering both the offline
+// path (carLinkDown, still no link back) and the fresh-observe path -- and
+// no fetch is ever attempted for it either way.
+#[test]
+fn car_queued_reply_past_its_ttl_is_discarded_and_spoken_expired_via_link_down() {
+    let setup = car_queue_setup_with_fake_clock(
+        1_000_000,
+        "let fetchAttempts = 0;\nconst fetch = async () => { fetchAttempts++; throw new Error('offline'); };\n",
+    );
+    run(wrap(
+        &setup,
+        r#"
+const pane = P('pane-1', 'working');
+carObserve({panes: [pane], notify: []}, __now);
+
+await carSend('will expire');
+if(fetchAttempts !== 1) throw new Error('setup: carSend should have attempted delivery once and failed offline');
+if(spoken.length !== 1 || spoken[0] !== 'queued — will send when connected.')
+  throw new Error('setup: the offline send should have queued, got ' + JSON.stringify(spoken));
+
+__now += 120001;   // past CAR_REPLY_TTL_MS
+carLinkDown();
+if(spoken[spoken.length-1] !== 'reply expired — not sent.')
+  throw new Error('an expired queued reply should be spoken expired by carLinkDown, got ' + JSON.stringify(spoken));
+if(fetchAttempts !== 1) throw new Error('an expired reply must never be attempted, got ' + fetchAttempts + ' attempts');
+"#,
+    ));
+}
+
+#[test]
+fn car_queued_reply_past_its_ttl_is_discarded_and_spoken_expired_via_fresh_observe() {
+    let setup = car_queue_setup_with_fake_clock(
+        1_000_000,
+        "let fetchAttempts = 0;\nconst fetch = async () => { fetchAttempts++; throw new Error('offline'); };\n",
+    );
+    run(wrap(
+        &setup,
+        r#"
+const pane = P('pane-1', 'working');
+carObserve({panes: [pane], notify: []}, __now);
+
+await carSend('will expire');
+if(fetchAttempts !== 1) throw new Error('setup: carSend should have attempted delivery once and failed offline');
+
+__now += 120001;   // past CAR_REPLY_TTL_MS, but this poll's own `at` is still fresh
+await carObserve({panes: [pane], notify: []}, __now);
+if(spoken[spoken.length-1] !== 'reply expired — not sent.')
+  throw new Error('an expired queued reply should be spoken expired on the next fresh observe, got ' + JSON.stringify(spoken));
+if(fetchAttempts !== 1) throw new Error('an expired reply must never be attempted, got ' + fetchAttempts + ' attempts');
+"#,
+    ));
+}
+
+// a queued reply is cancelled -- never delivered after the fact -- when the
+// context it was composed in has moved on: the pane's state changed, or the
+// pane has dropped out of the poll entirely.
+#[test]
+fn car_queued_reply_cancelled_when_the_prompt_changes_or_the_pane_disappears() {
+    let setup = car_queue_setup(
+        "let fetchAttempts = 0;\nconst fetch = async () => { fetchAttempts++; throw new Error('offline'); };\n",
+    );
+    run(wrap(
+        &setup,
+        r#"
+const original = P('pane-1', 'working');
+carObserve({panes: [original], notify: []});
+await carSend('reply-1');
+if(fetchAttempts !== 1) throw new Error('setup: the first queued send should have attempted once');
+if(spoken.length !== 1) throw new Error('setup: expected one queued notice');
+
+const changed = P('pane-1', 'blocked', {prompt: {question: 'q2', options: [], risk: 'voice'}});
+await carObserve({panes: [changed], notify: []});
+if(spoken[spoken.length-1] !== 'reply cancelled — the prompt changed.')
+  throw new Error('a reply whose pane moved on should be cancelled, got ' + JSON.stringify(spoken));
+if(fetchAttempts !== 1) throw new Error('a cancelled reply must never be attempted, got ' + fetchAttempts + ' attempts');
+
+// same setup again, this time the pane vanishes from the poll entirely.
+carObserve({panes: [P('pane-2', 'working')], notify: []});
+await carSend('reply-2');
+if(fetchAttempts !== 2) throw new Error('setup: the second queued send should have attempted once');
+
+await carObserve({panes: [], notify: []});
+if(spoken[spoken.length-1] !== 'reply cancelled — the prompt changed.')
+  throw new Error('a reply whose pane disappeared should be cancelled, got ' + JSON.stringify(spoken));
+if(fetchAttempts !== 2) throw new Error('a cancelled reply must never be attempted, got ' + fetchAttempts + ' attempts');
+"#,
+    ));
+}
+
+// The two seams the reply queue shares with the answer grammar. First: a
+// prompt APPEARING on the target pane cancels a queued reply even when the
+// pane's key is unchanged -- a promptless blocked pane whose prompt becomes
+// readable (same state, empty question, so the same key) must not have a
+// stale chat reply posted around the grammar, the hold, and the desk
+// refusal into it.
+#[test]
+fn car_queued_reply_cancelled_when_a_prompt_appears_under_the_same_key() {
+    let setup = car_queue_setup(
+        "let attempts = 0;\nconst fetch = async () => { attempts++; throw new Error('offline'); };\n",
+    );
+    run(wrap(
+        &setup,
+        r#"
+carObserve({panes: [P('pane-1', 'blocked')], notify: []});
+await carSend('dictated chat to an unreadable prompt');
+if(attempts !== 1) throw new Error('setup: the offline send should have attempted once');
+if(spoken.length !== 1 || spoken[0] !== 'queued — will send when connected.')
+  throw new Error('setup: expected the reply to queue, got ' + JSON.stringify(spoken));
+
+// Same pane, same state, and a question that is empty -- so carKey is
+// byte-identical to the promptless one -- but a prompt object is now up.
+await carObserve({panes: [P('pane-1', 'blocked', {prompt: {question: '', options: [], risk: 'voice'}})], notify: []});
+if(spoken[spoken.length-1] !== 'reply cancelled — the prompt changed.')
+  throw new Error('a reply facing a newly-appeared prompt should be cancelled, got ' + JSON.stringify(spoken));
+if(attempts !== 1) throw new Error('a cancelled reply must never be attempted, got ' + attempts + ' attempts');
+"#,
+    ));
+}
+
+// Second: a pending confirmation hold owns the driver's next words, so the
+// queue does not drain while one is up -- and drains normally once the hold
+// is settled. Driven entirely through the public surface: the hold is
+// created by answering a confirm-class prompt and settled by confirming it.
+#[test]
+fn car_queued_reply_does_not_drain_while_a_confirmation_is_held() {
+    let setup = car_queue_setup(
+        r#"
+let online = false;
+let attempts = 0;
+const fetchCalls = [];
+const fetch = async (url, opts) => {
+  attempts++;
+  if(!online) throw new Error('offline');
+  fetchCalls.push({url, opts});
+  return { ok: true, status: 200, json: async () => ({}) };
+};
+"#,
+    );
+    run(wrap(
+        &setup,
+        r#"
+carObserve({panes: [P('pane-1', 'working')], notify: []});
+await carSend('queued while offline');
+if(attempts !== 1 || spoken.length !== 1 || spoken[0] !== 'queued — will send when connected.')
+  throw new Error('setup: expected the reply to queue, got ' + JSON.stringify(spoken));
+
+// A confirm-class prompt arrives on another pane while still offline (the
+// flush retries the entry, still offline, and leaves it queued), and the
+// driver's next utterance parks a hold behind its read-back.
+const confirm = P('pane-2', 'blocked', {prompt: {question: 'push it?',
+  options: [{key: '1', label: 'Yes'}, {key: '2', label: 'No'}], risk: 'confirm'}});
+await carObserve({panes: [confirm, P('pane-1', 'working')], notify: []});
+if(attempts !== 2) throw new Error('setup: the still-offline flush should have retried once, got ' + attempts);
+await carSend('one');
+if(spoken[spoken.length-1] !== 'Yes. say yes to confirm, or no to cancel.')
+  throw new Error('setup: expected the confirm read-back, got ' + JSON.stringify(spoken));
+
+// Link back, hold still pending: the queue must not drain.
+online = true;
+await carObserve({panes: [confirm, P('pane-1', 'working')], notify: []});
+if(attempts !== 2) throw new Error('the queue must not drain while a confirmation is held, got ' + attempts + ' attempts');
+
+// The confirmation settles (posts to /api/answer); the next poll drains the
+// queued chat reply to its own pane through /api/send.
+await carSend('yes');
+await carObserve({panes: [confirm, P('pane-1', 'working')], notify: []});
+if(fetchCalls.length !== 2 || fetchCalls[0].url !== '/api/answer' || fetchCalls[1].url !== '/api/send')
+  throw new Error('expected the confirmed answer first and the drained reply second, got ' + JSON.stringify(fetchCalls.map(c=>c.url)));
+const drained = JSON.parse(fetchCalls[1].opts.body);
+if(drained.pane !== 'pane-1' || drained.text !== 'queued while offline' || drained.origin !== 'voice')
+  throw new Error('the drained reply lost its pane, text, or origin: ' + fetchCalls[1].opts.body);
+"#,
+    ));
+}
+
+// an HTTP non-ok on flush is terminal, not retryable: the reply speaks
+// "failed" (or the 403 refusal, exercised elsewhere) and is discarded, so
+// the following poll makes no further attempt for it.
+#[test]
+fn car_queued_reply_http_failure_on_flush_speaks_failed_and_is_discarded() {
+    let setup = car_queue_setup(
+        r#"
+let mode = 'offline';
+let attempts = 0;
+const fetch = async () => {
+  attempts++;
+  if(mode === 'offline') throw new Error('offline');
+  return { ok: false, status: 500, json: async () => ({}) };
+};
+"#,
+    );
+    run(wrap(
+        &setup,
+        r#"
+const pane = P('pane-1', 'working');
+carObserve({panes: [pane], notify: []});
+await carSend('anything');
+if(spoken.length !== 1 || spoken[0] !== 'queued — will send when connected.')
+  throw new Error('setup: expected the reply to queue first');
+
+mode = 'nonok';
+await carObserve({panes: [pane], notify: []});
+if(spoken.length !== 2 || spoken[1] !== 'failed')
+  throw new Error('an HTTP failure on flush should speak "failed", got ' + JSON.stringify(spoken));
+if(attempts !== 2) throw new Error('expected exactly one offline attempt and one HTTP attempt, got ' + attempts);
+
+await carObserve({panes: [pane], notify: []});
+if(attempts !== 2) throw new Error('a discarded failed reply must not be retried, got ' + attempts + ' attempts');
+if(spoken.length !== 2) throw new Error('the follow-up poll should speak nothing new, got ' + JSON.stringify(spoken));
+"#,
+    ));
+}
+
+// a flush attempt while the link is STILL down (not yet the reconnect) must
+// leave the entry queued and speak nothing extra -- the "queued" phrase was
+// already spoken once at queue time, so a poll that finds the link still
+// offline is not itself news. The entry only delivers, and speaks "sent",
+// once a later poll finds the link actually back.
+#[test]
+fn car_queued_reply_still_offline_on_flush_stays_queued_and_speaks_nothing_extra() {
+    let setup = car_queue_setup(
+        r#"
+let online = false;
+let attempts = 0;
+const fetchCalls = [];
+const fetch = async (url, opts) => {
+  attempts++;
+  if(!online) throw new Error('offline');
+  fetchCalls.push({url, opts});
+  return { ok: true, status: 200, json: async () => ({}) };
+};
+"#,
+    );
+    run(wrap(
+        &setup,
+        r#"
+const pane = P('pane-1', 'working');
+carObserve({panes: [pane], notify: []});
+await carSend('anything');
+if(attempts !== 1) throw new Error('setup: the direct send should have attempted delivery once');
+if(spoken.length !== 1 || spoken[0] !== 'queued — will send when connected.')
+  throw new Error('setup: expected the reply to queue first');
+
+// still offline: a retry is attempted, but it must not re-speak "queued"
+// and must not drop the entry.
+await carObserve({panes: [pane], notify: []});
+if(attempts !== 2) throw new Error('a poll while still offline should retry the delivery once, got ' + attempts);
+if(fetchCalls.length !== 0) throw new Error('a still-offline retry must not have delivered anything');
+if(spoken.length !== 1) throw new Error('a still-offline retry should speak nothing extra, got ' + JSON.stringify(spoken));
+
+online = true;
+await carObserve({panes: [pane], notify: []});
+if(attempts !== 3) throw new Error('the next poll with the link back should attempt delivery once more, got ' + attempts);
+if(fetchCalls.length !== 1) throw new Error('the entry should have delivered once the link was back, got ' + fetchCalls.length);
+if(spoken.length !== 2 || spoken[1] !== 'sent')
+  throw new Error('the delivered reply should speak "sent", got ' + JSON.stringify(spoken));
+"#,
+    ));
+}
+
+// The reviewer's repro for the race between an in-flight delivery and a poll
+// that lands mid-await: carFlushQueue's own carHeld check, and the pane
+// snapshot each entry is validated against, used to be read only once at the
+// top of the flush. While the first entry's delivery is awaited, a fresh
+// poll can land -- its own flush is a no-op on carFlushing, but it still
+// retargets the current pane and lets the driver's next utterance park a
+// confirmation hold. The flush must not deliver the *next* entry once that
+// hold is up, even though that entry's own pane never itself carried a
+// prompt: the hold owns the driver's next words, full stop. Delivery for the
+// held entry is proven to resume, unharmed, once the hold settles.
+#[test]
+fn car_flush_defers_the_next_entry_while_a_confirmation_hold_is_pending_from_a_poll_that_landed_mid_delivery(
+) {
+    let setup = car_queue_setup(
+        r#"
+let online = false;
+let hangNext = false;
+let releaseFirst;
+const firstGate = new Promise(resolve => { releaseFirst = resolve; });
+const fetchCalls = [];
+const fetch = async (url, opts) => {
+  if(url === '/api/answer'){
+    fetchCalls.push({url, opts});
+    return { ok: true, status: 200, json: async () => ({}) };
+  }
+  if(!online) throw new Error('offline');
+  if(hangNext){ hangNext = false; await firstGate; }
+  fetchCalls.push({url, opts});
+  return { ok: true, status: 200, json: async () => ({}) };
+};
+"#,
+    );
+    run(wrap(
+        &setup,
+        r#"
+const paneA = P('pane-1', 'working');
+const paneB = P('pane-2', 'working');
+
+carObserve({panes: [paneA, paneB], notify: []});
+await carSend('first');
+
+carObserve({panes: [paneB, paneA], notify: []});
+await carSend('second');
+if(spoken.length !== 2 || spoken[0] !== 'queued — will send when connected.' || spoken[1] !== 'queued — will send when connected.')
+  throw new Error('setup: both sends should have queued offline, got ' + JSON.stringify(spoken));
+
+online = true;
+hangNext = true;
+// Kick off the flush without awaiting it -- pane-1's entry ("first") hangs
+// mid-delivery on firstGate.
+const flush = carObserve({panes: [paneA, paneB], notify: []});
+
+// A fresh poll lands mid-flight (its own flush no-ops on carFlushing): pane-1
+// now shows a confirm-risk prompt, and the driver's next utterance parks a
+// hold against it.
+const confirmA = P('pane-1', 'blocked', {prompt: {question: 'push it?',
+  options: [{key: '1', label: 'Yes'}, {key: '2', label: 'No'}], risk: 'confirm'}});
+await carObserve({panes: [confirmA, paneB], notify: []});
+await carSend('one');
+if(spoken[spoken.length-1] !== 'Yes. say yes to confirm, or no to cancel.')
+  throw new Error('setup: expected the confirm read-back to park a hold, got ' + JSON.stringify(spoken));
+
+releaseFirst();
+await flush;
+
+const sendCalls = fetchCalls.filter(c => c.url === '/api/send');
+if(sendCalls.length !== 1) throw new Error('only the in-flight first entry should have reached /api/send by now, got ' + sendCalls.length);
+if(JSON.parse(sendCalls[0].opts.body).pane !== 'pane-1') throw new Error('the wrong entry was delivered');
+if(sendCalls.some(c => JSON.parse(c.opts.body).text === 'second'))
+  throw new Error('the second entry must never be delivered raw to /api/send while a confirmation hold is pending');
+
+// The hold settles; the entry it deferred then drains normally on a later poll.
+await carSend('yes');
+await carObserve({panes: [paneB, paneA], notify: []});
+const finalSendCalls = fetchCalls.filter(c => c.url === '/api/send');
+if(finalSendCalls.length !== 2) throw new Error('the deferred entry should have drained once the hold settled, got ' + finalSendCalls.length + ' send calls');
+const drained = JSON.parse(finalSendCalls[1].opts.body);
+if(drained.text !== 'second' || drained.pane !== 'pane-2')
+  throw new Error('the deferred entry did not drain with the right pane/text: ' + finalSendCalls[1].opts.body);
+"#,
+    ));
+}
+
+// A simpler mid-flush staleness case, isolating carLastPanes on its own (no
+// hold involved): the second entry's pane drops out of the board entirely in
+// a poll that lands while the first entry's delivery is still hung. Once
+// that delivery resolves, the second entry must be validated against the
+// newer poll -- which no longer carries its pane at all -- and cancelled,
+// never delivered to a pane that no longer exists.
+#[test]
+fn car_flush_cancels_a_queued_entry_whose_pane_vanished_in_a_poll_that_landed_mid_delivery() {
+    let setup = car_queue_setup(
+        r#"
+let online = false;
+let hangNext = false;
+let releaseFirst;
+const firstGate = new Promise(resolve => { releaseFirst = resolve; });
+const fetchCalls = [];
+const fetch = async (url, opts) => {
+  if(!online) throw new Error('offline');
+  if(hangNext){ hangNext = false; await firstGate; }
+  fetchCalls.push({url, opts});
+  return { ok: true, status: 200, json: async () => ({}) };
+};
+"#,
+    );
+    run(wrap(
+        &setup,
+        r#"
+const pane = P('pane-1', 'working');
+carObserve({panes: [pane], notify: []});
+await carSend('first');
+await carSend('second');
+if(spoken.length !== 2) throw new Error('setup: both sends should have queued offline, got ' + JSON.stringify(spoken));
+
+online = true;
+hangNext = true;
+const flush = carObserve({panes: [pane], notify: []});
+
+// A fresh poll lands mid-flight: pane-1 has dropped out of the board
+// entirely. This poll's own flush no-ops on carFlushing.
+await carObserve({panes: [], notify: []});
+
+releaseFirst();
+await flush;
+
+if(fetchCalls.length !== 1) throw new Error('only the in-flight first entry should ever reach /api/send, got ' + fetchCalls.length);
+if(JSON.parse(fetchCalls[0].opts.body).text !== 'first') throw new Error('the wrong entry was delivered');
+if(spoken[spoken.length-1] !== 'reply cancelled — the prompt changed.')
+  throw new Error('the second entry, validated against the newer poll showing no pane, should be cancelled, got ' + JSON.stringify(spoken));
+"#,
+    ));
+}
+
+// Finding: re-fixturing had quietly retired the carKey-mismatch discriminator
+// from test coverage -- deleting `carKey(pane) !== entry.promptKey` from the
+// cancel condition passed the whole suite. A promptless pane moving to a
+// different state is invisible to both `!pane` and `pane.prompt`; only the
+// key comparison catches it.
+#[test]
+fn car_queued_reply_cancelled_when_the_promptless_pane_moves_to_a_different_state() {
+    let setup = car_queue_setup(
+        "let attempts = 0;\nconst fetch = async () => { attempts++; throw new Error('offline'); };\n",
+    );
+    run(wrap(
+        &setup,
+        r#"
+carObserve({panes: [P('pane-1', 'working')], notify: []});
+await carSend('reply');
+if(attempts !== 1 || spoken.length !== 1 || spoken[0] !== 'queued — will send when connected.')
+  throw new Error('setup: expected the reply to queue, got ' + JSON.stringify(spoken));
+
+// Same pane, still promptless, but a different state.
+await carObserve({panes: [P('pane-1', 'waiting')], notify: []});
+if(spoken[spoken.length-1] !== 'reply cancelled — the prompt changed.')
+  throw new Error('a reply whose promptless pane moved to a different state should be cancelled, got ' + JSON.stringify(spoken));
+if(attempts !== 1) throw new Error('a cancelled reply must never be attempted, got ' + attempts + ' attempts');
 "#,
     ));
 }
@@ -1298,6 +1893,183 @@ carObserve({panes: [P('p', 'blocked', {prompt: {question: within.join(''), optio
 if(spoken.length !== 2) throw new Error('a change within the first 120 code points did not re-announce, got ' + JSON.stringify(spoken));
 "#,
     ));
+}
+
+// A fake clock, prepended to `car_setup()`'s own setup so `Date.now()` reads
+// `__now` from the moment the car block itself evals (its `carLastFresh =
+// Date.now()` included) rather than the wall clock -- tests advance `__now`
+// to drive gaps deterministically instead of actually sleeping.
+fn car_setup_with_fake_clock(start: i64) -> String {
+    format!("let __now = {start}; Date.now = () => __now;\n{}", car_setup())
+}
+
+// A gap that never crosses the freshness bound must stay silent, no matter
+// how many times the link is polled for it.
+#[test]
+fn car_link_down_blip_below_the_bound_speaks_nothing() {
+    run(wrap(
+        &car_setup_with_fake_clock(1_000_000),
+        r#"
+__now += 5000;
+carLinkDown();
+__now += 5000;
+carLinkDown();
+if(spoken.length !== 0) throw new Error('a blip below the freshness bound should stay silent, got ' + JSON.stringify(spoken));
+"#,
+    ));
+}
+
+// A gap past the bound speaks the drop exactly once, however many times
+// `carLinkDown` is polled while the link stays down.
+#[test]
+fn car_link_down_past_the_bound_speaks_connection_lost_once() {
+    run(wrap(
+        &car_setup_with_fake_clock(1_000_000),
+        r#"
+__now += 35000;
+carLinkDown();
+carLinkDown();
+carLinkDown();
+if(spoken.length !== 1 || spoken[0] !== 'connection lost.')
+  throw new Error('a gap past the bound should speak "connection lost." exactly once, got ' + JSON.stringify(spoken));
+"#,
+    ));
+}
+
+// Reconnection speaks "connection back." on the next fresh poll, before the
+// sweep runs: a prompt announced before the gap and unchanged after it is
+// not re-announced, a prompt whose question changed during the gap is
+// announced exactly once, and a pane that cleared (blocked -> working, a
+// state absent from `notify`) announces nothing.
+#[test]
+fn car_link_recovery_speaks_connection_back_then_only_the_real_change() {
+    run(wrap(
+        &car_setup_with_fake_clock(1_000_000),
+        r#"
+carObserve({panes: [P('p1','working',{window:'1'}), P('p2','working',{window:'2'}), P('p3','working',{window:'3'})], notify: ['blocked']});
+carObserve({panes: [
+  P('p1','blocked',{window:'1', prompt:{question:'q1', options:[], risk:'voice'}}),
+  P('p2','blocked',{window:'2', prompt:{question:'q2', options:[], risk:'voice'}}),
+  P('p3','blocked',{window:'3', prompt:{question:'q3', options:[], risk:'voice'}})
+], notify: ['blocked']});
+if(spoken.length !== 3) throw new Error('setup: expected 3 announcements before the gap, got ' + JSON.stringify(spoken));
+
+__now += 35000;
+carLinkDown();
+carLinkDown();
+if(spoken.length !== 4 || spoken[3] !== 'connection lost.')
+  throw new Error('the drop was not announced exactly once, got ' + JSON.stringify(spoken));
+
+carObserve({panes: [
+  P('p1','blocked',{window:'1', prompt:{question:'q1', options:[], risk:'voice'}}),
+  P('p2','blocked',{window:'2', prompt:{question:'q2-changed', options:[], risk:'voice'}}),
+  P('p3','working',{window:'3'})
+], notify: ['blocked']}, __now);
+
+if(spoken.length !== 6) throw new Error('expected reconnection plus exactly one changed-pane announcement, got ' + JSON.stringify(spoken));
+if(spoken[4] !== 'connection back.') throw new Error('reconnection was not announced before the sweep, got ' + JSON.stringify(spoken));
+if(!spoken[5].includes('s:2')) throw new Error('the changed question was not announced, got ' + JSON.stringify(spoken));
+"#,
+    ));
+}
+
+// A response that resolves stale -- its `at` more than the freshness bound
+// before the fake now -- is ignored entirely: nothing spoken, carSeen not
+// reseeded (proven by a following fresh poll's real transition still
+// announcing exactly once, which a reseed would have swallowed as a silent
+// first sighting), and carPane/#carLabel not retargeted by the stale data.
+#[test]
+fn car_observe_ignores_a_stale_response_entirely() {
+    run(wrap(
+        &car_setup_with_fake_clock(1_000_000),
+        r#"
+const at_seed = __now;
+carObserve({panes: [P('p','working',{window:'1'})], notify: ['blocked']}, at_seed);
+if($('#carLabel').textContent !== 's:1') throw new Error('setup: carLabel not seeded');
+if(sel !== 'p') throw new Error('setup: sel not seeded');
+
+const at_stale = __now;
+__now += 40000;   // Date.now() - at_stale is now past CAR_STALE_MS
+carObserve({panes: [P('other','blocked',{window:'9', prompt:{question:'q', options:[], risk:'voice'}})], notify: ['blocked']}, at_stale);
+
+if(spoken.length !== 0) throw new Error('a stale response must not announce anything, got ' + JSON.stringify(spoken));
+if($('#carLabel').textContent !== 's:1') throw new Error('a stale response retargeted the current pane label');
+if(sel !== 'p') throw new Error('a stale response retargeted sel');
+
+carObserve({panes: [P('p','blocked',{window:'1', prompt:{question:'real', options:[], risk:'voice'}})], notify: ['blocked']}, __now);
+if(spoken.length !== 1) throw new Error('the real transition after a stale poll should still announce exactly once, got ' + JSON.stringify(spoken));
+"#,
+    ));
+}
+
+// Two overlapping polls can resolve out of order: a later-started poll can
+// come back before an earlier, slower one. A response with an older `at`
+// than the last one already accepted must be rejected even though it is
+// still within CAR_STALE_MS of now -- otherwise it rewinds carSeen and the
+// next identical fresh poll re-announces a prompt already spoken.
+#[test]
+fn car_observe_rejects_a_stale_but_fresh_out_of_order_response() {
+    run(wrap(
+        &car_setup_with_fake_clock(1_000_000),
+        r#"
+carObserve({panes: [P('p','working')], notify: ['blocked']}, __now);
+const at_before_transition = __now;
+__now += 1000;
+carObserve({panes: [P('p','blocked',{prompt:{question:'q', options:[], risk:'voice'}})], notify: ['blocked']}, __now);
+if(spoken.length !== 1) throw new Error('setup: the transition into blocked should have announced once, got ' + JSON.stringify(spoken));
+
+// A pre-transition snapshot resolving late: its `at` is older than the last
+// accepted poll's `at` (__now, above), but still well within CAR_STALE_MS of
+// the current fake now -- so only the new monotonic check can reject it.
+carObserve({panes: [P('p','working')], notify: ['blocked']}, at_before_transition);
+if(spoken.length !== 1) throw new Error('an out-of-order response must not speak anything, got ' + JSON.stringify(spoken));
+
+// carSeen must not have been rewound by it: the identical fresh poll that
+// already ran must stay silent, not re-announce.
+carObserve({panes: [P('p','blocked',{prompt:{question:'q', options:[], risk:'voice'}})], notify: ['blocked']}, __now);
+if(spoken.length !== 1) throw new Error('an out-of-order response rewound carSeen -- the already-spoken prompt re-announced, got ' + JSON.stringify(spoken));
+"#,
+    ));
+}
+
+// carLinkDown is a no-op outside car mode, however long the gap runs.
+#[test]
+fn car_link_down_outside_car_mode_speaks_nothing() {
+    let setup = format!(
+        "let __now = 1000000; Date.now = () => __now;\n{}\n{}\n{}\n{}\n",
+        dom_stub(),
+        location_js("?car=0"),
+        storage_js(None),
+        no_fetch_js()
+    );
+    run(wrap(
+        &setup,
+        r#"
+__now += 60000;
+carLinkDown();
+carLinkDown();
+if(spoken.length !== 0) throw new Error('carLinkDown outside car mode must stay silent, got ' + JSON.stringify(spoken));
+"#,
+    ));
+}
+
+// A drift check on `loadOverview`'s own wiring, the same pattern as
+// `dom_stub_pane_label_and_state_label_match_the_shipped_page`: pins the
+// guarded call into `carLinkDown` from the fetch's catch, and that
+// `loadOverview` passes its own fetch-start time through to `carObserve`.
+#[test]
+fn load_overview_wires_car_link_down_and_passes_fetch_start_time_to_car_observe() {
+    let page =
+        String::from_utf8_lossy(ayeaye::assets::bytes("app.html").expect("the app is embedded"))
+            .into_owned();
+    assert!(
+        page.contains("if(typeof carLinkDown === 'function') carLinkDown();"),
+        "loadOverview's catch no longer calls carLinkDown the way carObserve is guarded"
+    );
+    assert!(
+        page.contains("carObserve(d, at)"),
+        "loadOverview no longer passes its fetch-start time through to carObserve"
+    );
 }
 
 // the parts that don't need a browser to check: the class

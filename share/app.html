@@ -1293,18 +1293,19 @@ const STATE_LABEL = {working:'working', running:'tool running',
 
 async function loadOverview(){
   let d;
+  const at = Date.now();
   try{
     const r = await fetch('/api/overview');
     if(r.status === 401) return;       // loadPanes owns the auth error state
     d = await r.json();
   }
-  catch(e){ return; }
+  catch(e){ if(typeof carLinkDown === 'function') carLinkDown(); return; }
   if(!d || !Array.isArray(d.panes)) return;
   if('voice' in d) setVoice(d.voice);
   // Car mode reads the same overview poll everyone else does; the hook is a
   // no-op outside car mode, and guarded so a harness that only loads part of
   // this page never trips over a name it did not define.
-  if(typeof carObserve === 'function') carObserve(d);
+  if(typeof carObserve === 'function') carObserve(d, at);
   const box = $('#ovlist'); box.innerHTML = '';
   d.panes.forEach(p=>{
     const el = document.createElement('div');
@@ -1936,13 +1937,162 @@ let carPane = null, carSending = false;
 // pane is currently in view, so skipping it mid-capture would announce a
 // transition late (on the next poll after capture clears) or, if the state
 // had already moved on by then, not at all.
-function carObserve(d){
+// A poll that never resolves, and one that resolves too late to trust, are
+// the same problem for a driver who cannot check a screen: state that is
+// stale beyond this bound must never be announced as current. `carLastFresh`
+// is the last poll's own start time accepted as current; `carDropSpoken`
+// tracks whether the current gap has already had its drop spoken, so a
+// flaky link narrates "lost" once and "back" once, not once per tick.
+const CAR_STALE_MS = 30000;
+let carLastFresh = Date.now();
+let carDropSpoken = false;
+
+// A voice reply composed during a gap is queued rather than dropped. An
+// approval whose context is this old is not one the driver would still
+// give, so a queued reply outlives its own confirmation window and no
+// further: past `expiresAt` it is discarded, not delivered late.
+const CAR_REPLY_TTL_MS = 120000;
+let carQueue = [];
+let carFlushing = false;
+// The freshest accepted poll's own panes -- set by carObserve on every poll
+// it accepts, mid-capture ones included, since acceptance is what makes it
+// the current truth. The flush validates each entry against this at the
+// moment it is actually about to touch that entry, not against whatever the
+// board looked like when the flush itself began.
+let carLastPanes = [];
+
+// The one place that actually posts a reply, shared by a direct send and a
+// queued retry: same body, same three spoken outcomes for an attempt that
+// actually reaches the server (sent / failed / the 403 refusal). A network
+// rejection is left unspoken here -- the caller decides what that means:
+// "queue it" for a first attempt, "still offline, try again next poll" for
+// a retry that was already spoken as queued once.
+// ponytail: delivery is at-least-once -- a reply whose response is lost to
+// the same flaky link retries on reconnect and the server may see it twice;
+// the upgrade path is a server-side idempotency key.
+async function carAttemptDelivery(entry){
+  try{
+    const r = await fetch('/api/send', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({pane: entry.pane, text: entry.text, enter:true, origin:'voice'})});
+    if(r.ok){ speak('sent'); return 'sent'; }
+    const d = await r.json().catch(()=>({}));
+    speak(r.status===403 && d.error ? d.error : 'failed');
+    return 'failed';
+  }catch(e){ return 'offline'; }
+}
+
+// Retries queued entries in order through the same delivery function a
+// direct send uses. Re-entrancy guarded: a flush already in flight makes a
+// second one a no-op rather than racing the same entries twice. Each entry
+// is checked fresh against carLastPanes -- the latest poll carObserve has
+// accepted, not whatever the board looked like when this flush began --
+// right before it is about to touch the network, and the hold is re-checked
+// there too: an awaited delivery can take long enough for a later poll to
+// land and for the driver to park a hold in the meantime, and neither is
+// something a snapshot taken at the top of this function could ever see. A
+// pane that vanished, or moved on to a different prompt, gets its reply
+// cancelled rather than delivered after the fact; a pending hold defers
+// everything behind it, untouched, to a later poll; and the first entry
+// still offline stops the flush right there, leaving it and everything
+// behind it queued for the next poll.
+async function carFlushQueue(){
+  if(carFlushing) return;
+  // A held confirmation owns the driver's next words: nothing replays while
+  // it is pending, or a background delivery could land in the very exchange
+  // the driver is being asked to confirm. The queue waits for a later poll.
+  if(carHeld) return;
+  carFlushing = true;
+  try{
+    while(carQueue.length){
+      // Re-checked every iteration, not just once at the top: a hold parked
+      // while the entry ahead of this one was mid-delivery must stop the
+      // flush here too, before this entry is ever touched.
+      if(carHeld) break;
+      const entry = carQueue[0];
+      if(Date.now() > entry.expiresAt){
+        carQueue.shift();
+        speak('reply expired — not sent.');
+        continue;
+      }
+      // Only carSend's promptless path ever queues, so an entry replays only
+      // into that same context: the pane still present, still under the key
+      // it was composed against, and still promptless -- checked against
+      // carLastPanes so a poll that landed after this flush started, even
+      // mid-await, is what decides. A prompt that has since appeared makes
+      // this a reply the grammar, the hold, and the desk refusal never gated
+      // -- cancelled, never delivered after the fact, rather than posted
+      // around them.
+      const pane = carLastPanes.find(p=>p.id===entry.pane);
+      if(!pane || pane.prompt || carKey(pane) !== entry.promptKey){
+        carQueue.shift();
+        speak('reply cancelled — the prompt changed.');
+        continue;
+      }
+      const outcome = await carAttemptDelivery(entry);
+      if(outcome === 'offline') break;   // still offline -- stays queued, retried next poll
+      // By identity, not position: carLinkDown can run mid-await and touch
+      // the queue, so a positional shift() here could remove whatever now
+      // sits at index 0 instead of the entry this attempt was actually for.
+      carQueue = carQueue.filter(e => e !== entry);   // sent or failed: both terminal, neither retried
+    }
+  }finally{ carFlushing = false; }
+}
+
+// Wired from loadOverview's own catch -- a fetch that never came back at all
+// gets no `at` to check, only the clock. A no-op outside car mode, and
+// silent on repeat once the drop for this gap has already been spoken. Also
+// where an offline gap's own expired replies get spoken, roughly when they
+// expire rather than waiting on a reconnect that may be a long way off.
+function carLinkDown(){
+  if(!carMode) return;
+  if(Date.now() - carLastFresh > CAR_STALE_MS && !carDropSpoken){
+    speak('connection lost.');
+    carDropSpoken = true;
+  }
+  // A flush already in flight owns the front of the queue -- its own loop
+  // checks each entry's TTL before ever touching the network, so filtering
+  // here too would race it: the entry a delivery is awaiting on could cross
+  // its TTL mid-flight and get spoken expired here, right before that same
+  // delivery resolves and speaks its own terminal outcome. Leave the queue
+  // alone while a flush owns it; the flush's own loop catches anything that
+  // expired once it gets there.
+  if(carFlushing) return;
+  carQueue = carQueue.filter(entry=>{
+    if(Date.now() <= entry.expiresAt) return true;
+    speak('reply expired — not sent.');
+    return false;
+  });
+}
+
+function carObserve(d, at = Date.now()){
   if(!carMode || !d || !Array.isArray(d.panes)) return;
+  // A stalled response resolving late is not current, and neither is one
+  // that resolves out of order behind a poll already accepted: a response
+  // must be both fresh (within CAR_STALE_MS of now) and monotonic (no older
+  // than the last accepted poll's own `at`), or overlapping polls could let
+  // a late, older snapshot rewind carSeen/carLastFresh and re-announce
+  // something already spoken. Either way this is exactly as if the response
+  // never arrived: no sweep, no carSeen reseed, no carPane retarget, no
+  // notices.
+  if(Date.now() - at > CAR_STALE_MS || at < carLastFresh) return;
+  carLastFresh = at;
+  // Reconnection is announced before the sweep runs, so the driver hears
+  // "back" first and only then whatever changed while the link was down.
+  if(carDropSpoken){ speak('connection back.'); carDropSpoken = false; }
   carSweep(d);
-  if(rec || busy || carSending) return;
+  // The freshest truth for the flush to validate against, stashed here --
+  // on every accepted poll, mid-capture ones included -- rather than only
+  // passed as this call's own argument, so a poll landing while an earlier
+  // flush is still awaiting a delivery updates what that flush sees next.
+  carLastPanes = d.panes;
+  // Returned so a caller -- a test, mainly -- can await the flush this poll
+  // just kicked off instead of racing it.
+  const flush = carFlushQueue();
+  if(rec || busy || carSending) return flush;
   carPane = d.panes[0] || null;
   if(carPane) sel = carPane.id;
   carRender();
+  return flush;
 }
 
 function carRender(){
@@ -2154,7 +2304,9 @@ async function carAnswer(text){
 // outcome against a screen, so both are spoken rather than shown.
 // `origin:"voice"` is load-bearing on both paths -- it is what makes the
 // server apply its risk gate to a hands-free send, and this must never be
-// sent without it.
+// sent without it. A plain reply composed during a gap in the link is
+// queued rather than dropped -- the driver hears "queued", never silence
+// standing in for a send that never happened.
 async function carSend(text){
   if(carHeld){
     clearTimeout(carHeld.timer);
@@ -2170,13 +2322,13 @@ async function carSend(text){
   if(!text || !sel) return speak('failed');
   carSending = true;
   try{
-    const r = await fetch('/api/send', {method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({pane:sel, text, enter:true, origin:'voice'})});
-    if(r.ok){ speak('sent'); return; }
-    const d = await r.json().catch(()=>({}));
-    speak(r.status===403 && d.error ? d.error : 'failed');
-  }catch(e){ speak('failed'); }
-  finally{ carSending = false; carTalkRender(); }
+    const entry = {pane: sel, text, promptKey: carPane ? carKey(carPane) : null,
+      expiresAt: Date.now() + CAR_REPLY_TTL_MS};
+    if(await carAttemptDelivery(entry) === 'offline'){
+      carQueue.push(entry);
+      speak('queued — will send when connected.');
+    }
+  }finally{ carSending = false; carTalkRender(); }
 }
 
 // screen awake: a screen that locks mid-drive is one the driver has to pick
