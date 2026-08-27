@@ -172,6 +172,7 @@ async fn the_picker_answers_over_a_socket() {
         // of whoever is running the suite.
         store: None,
         push: None,
+        satellite: false,
     };
     let listener = ayeaye::server::listen(&settings)
         .await

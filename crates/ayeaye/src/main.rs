@@ -209,8 +209,11 @@ fn serve(args: &[String]) -> ExitCode {
         let settings = Arc::new(settings);
         let notifications = ayeaye::notify::Config::resolve(|name| std::env::var(name).ok());
         eprintln!("ayeaye: {}", notifications.describe());
-        ayeaye::notify::watcher(Arc::clone(&settings), notifications);
-        if let Err(why) = server::serve(listener, settings).await {
+        let hub = Arc::new(ayeaye::hub::Hub::new());
+        if !settings.satellite {
+            ayeaye::notify::watcher(Arc::clone(&settings), Arc::clone(&hub), notifications);
+        }
+        if let Err(why) = server::serve_with_hub(listener, settings, hub).await {
             eprintln!("ayeaye: server stopped: {why}");
             return ExitCode::FAILURE;
         }

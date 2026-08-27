@@ -9,7 +9,8 @@
 
 use crate::json;
 use crate::peer::HostName;
-use crate::prompt::{self, Prompt};
+use crate::peer::PaneId;
+use crate::prompt::{self, Choice, Prompt};
 use crate::session::Kind;
 use crate::session::status::{State, Status};
 use crate::tmux::Pane;
@@ -47,6 +48,61 @@ pub struct Host {
 }
 
 impl Card {
+    /// Read the exact card object [`body`] writes for a hub consumer.
+    pub fn from_object(text: &str) -> Option<Card> {
+        let value = json::parse(text).ok()?;
+        let string = |name| value.get(name)?.text().map(str::to_owned);
+        let prompt = match value.get("prompt")? {
+            json::Value::Null => None,
+            prompt => Some(Prompt {
+                question: prompt.get("question")?.text()?.to_owned(),
+                options: match prompt.get("options")? {
+                    json::Value::List(options) => options
+                        .iter()
+                        .map(|choice| {
+                            Some(Choice {
+                                key: choice.get("key")?.text()?.to_owned(),
+                                label: choice.get("label")?.text()?.to_owned(),
+                            })
+                        })
+                        .collect::<Option<Vec<_>>>()?,
+                    _ => return None,
+                },
+            }),
+        };
+        Some(Card {
+            pane: Pane {
+                id: PaneId::parse(&string("id")?).ok()?,
+                session: string("session")?,
+                window: string("window")?,
+                name: string("name")?,
+                cmd: string("cmd")?,
+                active: match value.get("active")? {
+                    json::Value::Bool(active) => *active,
+                    _ => return None,
+                },
+            },
+            kind: value
+                .get("kind")
+                .and_then(json::Value::text)
+                .and_then(Kind::of),
+            agent_id: value
+                .get("agent_id")
+                .and_then(json::Value::text)
+                .map(str::to_owned),
+            state: value
+                .get("state")
+                .and_then(json::Value::text)
+                .and_then(State::of),
+            age: match json::member(text, "age")? {
+                "null" => None,
+                age => Some(age.parse().ok()?),
+            },
+            last: string("last")?,
+            prompt,
+        })
+    }
+
     /// Merge one pane's three answers into its card.
     ///
     /// The prompt is checked for every pane, not just resolved agents:
@@ -292,6 +348,16 @@ mod tests {
 
     fn ids(cards: &[Card]) -> Vec<String> {
         cards.iter().map(|card| card.pane.id.qualified()).collect()
+    }
+
+    #[test]
+    fn the_overview_contract_reads_its_own_complete_card() {
+        let card = Card::of(
+            pane("%1", "claude"),
+            Some((Kind::Claude, "abcd1234".into(), status(State::Waiting, 7))),
+            Some(question()),
+        );
+        assert_eq!(Card::from_object(&super::card_object(&card)), Some(card));
     }
 
     // AYEAYE-49 — a prompt overrides the transcript-derived state, which

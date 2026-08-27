@@ -83,6 +83,8 @@ pub struct Settings {
     pub store: Option<PathBuf>,
     /// Push subscriptions and the VAPID key, shared by the API and watcher.
     pub push: Option<Arc<Mutex<crate::push::Store>>>,
+    /// Whether this process is a satellite, which never publishes push notifications.
+    pub satellite: bool,
 }
 
 /// Why a configuration could not be resolved.
@@ -211,6 +213,7 @@ impl Settings {
                 .map(crate::push::Store::load)
                 .map(Mutex::new)
                 .map(Arc::new),
+            satellite: env("ROLE").is_some_and(|role| role.eq_ignore_ascii_case("satellite")),
         })
     }
 
@@ -744,6 +747,20 @@ mod tests {
         assert_eq!(settings.port, DEFAULT_PORT);
         assert_eq!(settings.bind, "127.0.0.1");
         assert_eq!(settings.address(), format!("127.0.0.1:{DEFAULT_PORT}"));
+        assert!(
+            !settings.satellite,
+            "an existing single-host install is a hub"
+        );
+    }
+
+    #[test]
+    fn setup_role_marks_only_satellites() {
+        let satellite = resolve(&[], |name| (name == "ROLE").then(|| "satellite".into()))
+            .expect("satellite settings");
+        assert!(satellite.satellite);
+        let hub =
+            resolve(&[], |name| (name == "ROLE").then(|| "hub".into())).expect("hub settings");
+        assert!(!hub.satellite);
     }
 
     // AYEAYE-42 — an argument beats the environment, and the environment beats

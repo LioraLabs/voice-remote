@@ -17,6 +17,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ayeaye_core::notify;
+use ayeaye_core::overview::{Card, Host};
+use ayeaye_core::peer::PaneId;
 use ayeaye_core::session::status::State;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand_core::{OsRng, RngCore};
@@ -88,7 +90,7 @@ fn named(look_up: &impl Fn(&str) -> Option<String>, name: &str) -> Option<String
 /// Spawned from `main` beside the server rather than inside `serve`, so a
 /// server driven by an integration test never notifies whoever runs the
 /// suite. The first sweep only seeds — a restart is not news.
-pub fn watcher(settings: Arc<Settings>, config: Config) {
+pub fn watcher(settings: Arc<Settings>, hub: Arc<crate::hub::Hub>, config: Config) {
     tokio::spawn(async move {
         let mut seen = notify::Seen::new();
         loop {
@@ -103,13 +105,38 @@ pub fn watcher(settings: Arc<Settings>, config: Config) {
                     continue;
                 }
             };
-            let (fresh, next) = notify::changes(&cards, &seen, &config.wanted);
+            let (fresh, next) = sweep(&cards, &hub.hosts(), &seen, &config.wanted);
             for card in fresh {
-                publish(&settings, &notify::message(card)).await;
+                publish(&settings, &notify::message(&card)).await;
             }
             seen = next;
         }
     });
+}
+
+/// One deterministic poll over the local board and the hub's atomic snapshots.
+fn sweep(
+    local: &[Card],
+    hosts: &[Host],
+    seen: &notify::Seen,
+    wanted: &BTreeSet<State>,
+) -> (Vec<Card>, notify::Seen) {
+    let mut cards = local.to_vec();
+    for host in hosts.iter().filter(|host| host.error.is_none()) {
+        cards.extend(host.panes.iter().filter_map(|pane| Card::from_object(pane)));
+    }
+    let (fresh, mut next) = notify::changes(&cards, seen, wanted);
+    for host in hosts.iter().filter(|host| host.error.is_some()) {
+        next.extend(
+            seen.iter()
+                .filter(|(id, _)| {
+                    PaneId::parse(id)
+                        .is_ok_and(|id| id.host().as_str().eq_ignore_ascii_case(&host.name))
+                })
+                .map(|(id, key)| (id.clone(), key.clone())),
+        );
+    }
+    (fresh.into_iter().cloned().collect(), next)
 }
 
 /// One message, published, best effort.
@@ -246,8 +273,13 @@ async fn push(
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, deliver};
+    use super::{Config, deliver, sweep};
     use ayeaye_core::notify;
+    use ayeaye_core::overview::{Card, Host};
+    use ayeaye_core::peer::{HostName, PaneId};
+    use ayeaye_core::prompt::Prompt;
+    use ayeaye_core::session::status::State;
+    use ayeaye_core::tmux::Pane;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
     use std::time::Duration;
@@ -259,6 +291,99 @@ mod tests {
                 .find(|(key, _)| *key == name)
                 .map(|(_, value)| value.to_string())
         }
+    }
+
+    fn card(host: &str, question: &str) -> Card {
+        Card {
+            pane: Pane {
+                id: PaneId::new(HostName::new(host).unwrap(), "%1").unwrap(),
+                session: "work".into(),
+                window: "1".into(),
+                name: "work".into(),
+                cmd: "codex".into(),
+                active: true,
+            },
+            kind: None,
+            agent_id: None,
+            state: Some(State::Blocked),
+            age: Some(1),
+            last: String::new(),
+            prompt: Some(Prompt {
+                question: question.into(),
+                options: Vec::new(),
+            }),
+        }
+    }
+
+    fn host(card: Option<&Card>, error: Option<&str>) -> Host {
+        let panes = card
+            .map(|card| {
+                let body = ayeaye_core::overview::body(
+                    card.pane.id.host(),
+                    std::slice::from_ref(card),
+                    false,
+                    None,
+                );
+                vec![
+                    serde_json::from_str::<serde_json::Value>(&body).unwrap()["panes"][0]
+                        .to_string(),
+                ]
+            })
+            .unwrap_or_default();
+        Host {
+            name: "spoke".into(),
+            panes,
+            error: error.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn remote_prompt_disconnect_and_reconnect_is_idempotent() {
+        let wanted = notify::wanted("blocked");
+        let local = card("hub", "Local?");
+        let first = card("spoke", "First?");
+        let (fresh, seen) = sweep(
+            std::slice::from_ref(&local),
+            &[host(Some(&first), None)],
+            &notify::Seen::new(),
+            &wanted,
+        );
+        assert!(fresh.is_empty(), "the first observation only seeds");
+        assert_eq!(seen.len(), 2, "qualified pane ids keep both %1 panes");
+
+        let (fresh, disconnected) = sweep(
+            std::slice::from_ref(&local),
+            &[host(None, Some("offline"))],
+            &seen,
+            &wanted,
+        );
+        assert!(fresh.is_empty());
+        assert_eq!(
+            disconnected, seen,
+            "an unreachable host retains dedup state"
+        );
+
+        let (fresh, unchanged) = sweep(
+            std::slice::from_ref(&local),
+            &[host(Some(&first), None)],
+            &disconnected,
+            &wanted,
+        );
+        assert!(
+            fresh.is_empty(),
+            "an unchanged reconnect is not current news"
+        );
+
+        let changed = card("spoke", "Second?");
+        let (fresh, _) = sweep(
+            std::slice::from_ref(&local),
+            &[host(Some(&changed), None)],
+            &unchanged,
+            &wanted,
+        );
+        assert_eq!(fresh.len(), 1, "a prompt changed during the gap fires once");
+        assert_eq!(fresh[0].pane.id.qualified(), "spoke/%1");
+        assert_eq!(fresh[0].prompt.as_ref().unwrap().question, "Second?");
     }
 
     // AYEAYE-84 — the watcher exists without transport configuration; an

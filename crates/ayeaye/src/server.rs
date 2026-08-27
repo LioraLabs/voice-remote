@@ -66,9 +66,13 @@ use crate::session;
 /// for every endpoint the rest of this milestone adds, and the one that was
 /// forgotten would be the hole.
 pub fn router(settings: Arc<Settings>) -> Router {
+    router_with_hub(settings, Arc::new(crate::hub::Hub::new()))
+}
+
+fn router_with_hub(settings: Arc<Settings>, hub: Arc<crate::hub::Hub>) -> Router {
     Router::new()
         .fallback(handle)
-        .with_state(App::running(settings))
+        .with_state(App::running(settings, hub))
 }
 
 /// Everything the handler needs: what the server was told to be, and the
@@ -96,8 +100,9 @@ impl App {
         }
     }
 
-    fn running(settings: Arc<Settings>) -> App {
-        let app = App::over(Arc::clone(&settings));
+    fn running(settings: Arc<Settings>, hub: Arc<crate::hub::Hub>) -> App {
+        let mut app = App::over(Arc::clone(&settings));
+        app.hub = hub;
         app.hub.start(settings);
         app
     }
@@ -127,6 +132,14 @@ pub async fn serve(
     listener: tokio::net::TcpListener,
     settings: Arc<Settings>,
 ) -> std::io::Result<()> {
+    serve_with_hub(listener, settings, Arc::new(crate::hub::Hub::new())).await
+}
+
+pub async fn serve_with_hub(
+    listener: tokio::net::TcpListener,
+    settings: Arc<Settings>,
+    hub: Arc<crate::hub::Hub>,
+) -> std::io::Result<()> {
     // Started here rather than in `main`, so a server driven by an integration
     // test has the sweeper a real one has. A lease that only expired in
     // production would be a lease nothing ever proved expires.
@@ -134,7 +147,7 @@ pub async fn serve(
     // No model sweeper any more. Letting go of an idle model is llama-swap's
     // decision now, and it is better placed to make it: it can see every model
     // on the machine, including the ones ayeaye is not asking for.
-    axum::serve(listener, router(settings)).await
+    axum::serve(listener, router_with_hub(settings, hub)).await
 }
 
 async fn handle(

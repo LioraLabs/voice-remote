@@ -497,6 +497,15 @@ fn write_settings(
     satellite: Option<&Satellite>,
 ) -> Result<String, Failed> {
     let mut wanted: Vec<(&str, String)> = Vec::new();
+    wanted.push((
+        "ROLE",
+        if satellite.is_some() {
+            "satellite"
+        } else {
+            "hub"
+        }
+        .into(),
+    ));
     if let Some(satellite) = satellite {
         wanted.push(("NAME", satellite.name.clone()));
         wanted.push(("BIND", satellite.bind.clone()));
@@ -883,6 +892,7 @@ mod tests {
         let settings = std::fs::read_to_string(&places.config_file).unwrap();
         assert!(settings.contains("AYEAYE_NAME=desk"), "{settings}");
         assert!(settings.contains("AYEAYE_BIND=10.0.0.2"), "{settings}");
+        assert!(settings.contains("AYEAYE_ROLE=satellite"), "{settings}");
         assert!(
             settings.contains("AYEAYE_SPEECH_MODEL=\"\"\n"),
             "{settings}"
@@ -1157,21 +1167,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    // AYEAYE-62 — and a run that was told nothing leaves a settings file that
-    // already exists exactly as it was. Rewriting it whole to say the same thing
-    // would change its modification time and its line order for no reason.
+    // AYEAYE-109 — setup always records the runtime role, while preserving
+    // settings it did not ask about.
     #[test]
-    fn a_run_with_nothing_to_say_leaves_the_settings_alone() {
+    fn hub_setup_records_its_role_and_keeps_existing_settings() {
         let root = scratch("settings-idle");
         let places = places(&root);
         std::fs::create_dir_all(places.config_file.parent().unwrap()).unwrap();
         std::fs::write(&places.config_file, "AYEAYE_BIND=10.0.0.1\n").unwrap();
         let said = write_settings(&places, &Flags::default(), None).expect("fine");
-        assert!(said.contains("already correct"), "{said}");
-        assert_eq!(
-            std::fs::read_to_string(&places.config_file).unwrap(),
-            "AYEAYE_BIND=10.0.0.1\n"
-        );
+        assert!(said.contains("wrote"), "{said}");
+        let settings = std::fs::read_to_string(&places.config_file).unwrap();
+        assert!(settings.contains("AYEAYE_BIND=10.0.0.1\n"), "{settings}");
+        assert!(settings.contains("AYEAYE_ROLE=hub\n"), "{settings}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
