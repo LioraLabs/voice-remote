@@ -521,7 +521,7 @@ impl<R: Runner> Asking<'_, R> {
             name: "peer",
             claim: format!("peer {name} answers at {url}"),
             verdict,
-            detail: mismatch.or(runner_reason),
+            detail: runner_reason.or(mismatch),
             explains_itself: false,
         }
     }
@@ -544,6 +544,7 @@ impl<R: Runner> Asking<'_, R> {
             "curl".to_string(),
             "--silent".to_string(),
             "--show-error".to_string(),
+            "--fail-with-body".to_string(),
             "--max-time".to_string(),
             TIMEOUT.to_string(),
             "-K".to_string(),
@@ -1280,6 +1281,51 @@ mod tests {
             .unwrap();
         assert_eq!(check.verdict, Verdict::Failed);
         assert_eq!(check.detail.as_deref(), Some("connection refused"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_peer_refusal_keeps_the_response_reason() {
+        let captured = machine_with(&["curl"]);
+        let peers = vec![
+            Peer::here(HostName::new("hub").unwrap()),
+            Peer::over(
+                HostName::new("gpu").unwrap(),
+                Transport::Http("http://gpu:8911".to_string()),
+            ),
+        ];
+        let root = std::env::temp_dir().join(format!("ayeaye-peer-refused-{}", std::process::id()));
+        let mut asked = asking(
+            &captured,
+            Answers::default()
+                .to(
+                    "http://gpu:8911/api/panes",
+                    false,
+                    r#"{"error":"shared token refused"}"#,
+                )
+                .to("curl", true, "200"),
+        );
+        asked.token = Some("wrong".to_string());
+        asked.state_dir = Some(root.clone());
+        asked.peers = &peers;
+        let check = asked
+            .run()
+            .checks
+            .into_iter()
+            .find(|check| check.name == "peer")
+            .unwrap();
+        assert_eq!(
+            check.detail.as_deref(),
+            Some(r#"{"error":"shared token refused"}"#)
+        );
+        assert!(
+            asked
+                .runner
+                .ran
+                .borrow()
+                .iter()
+                .any(|argv| argv.iter().any(|argument| argument == "--fail-with-body"))
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -500,6 +500,8 @@ fn write_settings(
     if let Some(satellite) = satellite {
         wanted.push(("NAME", satellite.name.clone()));
         wanted.push(("BIND", satellite.bind.clone()));
+        wanted.push((settings::SPEECH_MODEL, String::new()));
+        wanted.push((settings::CLEANUP_MODEL, String::new()));
     } else if let Some(bind) = &flags.bind {
         wanted.push(("BIND", bind.clone()));
     }
@@ -845,6 +847,12 @@ mod tests {
             ..Flags::default()
         };
         let places = places(&root);
+        std::fs::create_dir_all(places.config_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &places.config_file,
+            "AYEAYE_SPEECH_MODEL=whisper\nAYEAYE_CLEANUP_MODEL=qwen\n",
+        )
+        .unwrap();
         let layout = layout(&root);
         let run = Run {
             captured: &captured,
@@ -868,6 +876,14 @@ mod tests {
         let settings = std::fs::read_to_string(&places.config_file).unwrap();
         assert!(settings.contains("AYEAYE_NAME=desk"), "{settings}");
         assert!(settings.contains("AYEAYE_BIND=10.0.0.2"), "{settings}");
+        assert!(
+            settings.contains("AYEAYE_SPEECH_MODEL=\"\"\n"),
+            "{settings}"
+        );
+        assert!(
+            settings.contains("AYEAYE_CLEANUP_MODEL=\"\"\n"),
+            "{settings}"
+        );
         assert_eq!(
             std::fs::read_to_string(&places.token_file).unwrap(),
             "shared\n"
