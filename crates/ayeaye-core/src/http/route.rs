@@ -139,7 +139,7 @@ const STREAM: &str = "/api/stream";
 
 /// The overview event stream. Like [`STREAM`], this needs its own route
 /// because it answers with a body that never ends.
-const EVENTS: &str = "/api/events";
+pub const EVENTS: &str = "/api/events";
 
 const fn asset(file: &'static str, content_type: &'static str) -> Asset {
     Asset { file, content_type }

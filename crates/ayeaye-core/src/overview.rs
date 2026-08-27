@@ -34,6 +34,18 @@ pub struct Card {
     pub prompt: Option<Prompt>,
 }
 
+/// One remote host's last complete overview snapshot.
+///
+/// The hub keeps the cards as JSON because a spoke already made the exact
+/// overview object.  Re-reading it into a second card type would give the two
+/// ends of the peer contract two serializers to keep in lockstep.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Host {
+    pub name: String,
+    pub panes: Vec<String>,
+    pub error: Option<String>,
+}
+
 impl Card {
     /// Merge one pane's three answers into its card.
     ///
@@ -113,6 +125,67 @@ pub fn body(host: &HostName, cards: &[Card], voice: bool, failed: Option<&str>) 
     body
 }
 
+/// Add the hub's remote snapshots to an overview body.
+///
+/// With no remotes this returns the local body byte-for-byte: satellites keep
+/// the payload their existing clients know.  With remotes, both this and
+/// [`panes`] consume the same [`Host`] snapshots, so an overview id cannot be
+/// absent from `/api/panes`.
+pub fn merge(body: &str, hosts: &[Host]) -> String {
+    merge_with(body, hosts, Some("voice"))
+}
+
+/// Add the hub's remote snapshots to a `/api/panes` body.
+pub fn panes(body: &str, hosts: &[Host]) -> String {
+    merge_with(body, hosts, None)
+}
+
+fn merge_with(body: &str, hosts: &[Host], voice: Option<&str>) -> String {
+    if hosts.is_empty() {
+        return body.to_string();
+    }
+    let host = json::member(body, "host").unwrap_or("null");
+    let local = json::member(body, "panes").unwrap_or("[]");
+    let local_error = json::member(body, "error");
+    let mut out = format!("{{\"host\":{host},\"panes\":[{}", list_contents(local));
+    for remote in hosts {
+        for pane in &remote.panes {
+            if !out.ends_with('[') {
+                out.push(',');
+            }
+            out.push_str(pane);
+        }
+    }
+    out.push(']');
+    if let Some(voice) = voice.and_then(|name| json::member(body, name)) {
+        out.push_str(&format!(",\"voice\":{voice}"));
+    }
+    if let Some(error) = local_error {
+        out.push_str(&format!(",\"error\":{error}"));
+    }
+    out.push_str(",\"hosts\":[{");
+    out.push_str(&format!("\"host\":{host}"));
+    if let Some(error) = local_error {
+        out.push_str(&format!(",\"error\":{error}"));
+    }
+    out.push('}');
+    for remote in hosts {
+        out.push_str(&format!(",{{\"host\":{}", json::string(&remote.name)));
+        if let Some(error) = &remote.error {
+            out.push_str(&format!(",\"error\":{}", json::string(error)));
+        }
+        out.push('}');
+    }
+    out.push_str("]}");
+    out
+}
+
+fn list_contents(list: &str) -> &str {
+    list.strip_prefix('[')
+        .and_then(|list| list.strip_suffix(']'))
+        .unwrap_or("")
+}
+
 /// Frame the opening overview snapshot.
 pub fn snapshot_event(body: &str) -> String {
     format!("event: snapshot\ndata: {body}\n\n")
@@ -169,7 +242,7 @@ fn named(value: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Card, body, next_event, order, snapshot_event};
+    use super::{Card, Host, body, merge, next_event, order, panes, snapshot_event};
     use crate::peer::{HostName, PaneId};
     use crate::prompt::{Choice, Prompt};
     use crate::session::Kind;
@@ -389,5 +462,27 @@ mod tests {
             next_event(&mut previous, unchanged),
             crate::transcript::PING
         );
+    }
+
+    #[test]
+    fn merged_overview_and_panes_share_remote_card_ids() {
+        let remote = Host {
+            name: "laptop".into(),
+            panes: vec![r#"{"id":"laptop/%2","session":"work"}"#.into()],
+            error: None,
+        };
+        let overview = merge(
+            r#"{"host":"desktop","panes":[{"id":"desktop/%1"}],"voice":true}"#,
+            std::slice::from_ref(&remote),
+        );
+        let pane_list = panes(
+            r#"{"host":"desktop","panes":[{"id":"desktop/%1"}]}"#,
+            &[remote],
+        );
+        for id in ["desktop/%1", "laptop/%2"] {
+            assert!(overview.contains(id), "overview missing {id}: {overview}");
+            assert!(pane_list.contains(id), "panes missing {id}: {pane_list}");
+        }
+        assert!(overview.contains(r#""hosts":[{"host":"desktop"},{"host":"laptop"}]"#));
     }
 }

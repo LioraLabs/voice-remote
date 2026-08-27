@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{FromRef, State};
-use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::Response;
 
 use ayeaye_core::dictation;
@@ -68,7 +68,7 @@ use crate::session;
 pub fn router(settings: Arc<Settings>) -> Router {
     Router::new()
         .fallback(handle)
-        .with_state(App::over(settings))
+        .with_state(App::running(settings))
 }
 
 /// Everything the handler needs: what the server was told to be, and the
@@ -80,6 +80,7 @@ pub fn router(settings: Arc<Settings>) -> Router {
 #[derive(Clone)]
 pub struct App {
     settings: Arc<Settings>,
+    hub: Arc<crate::hub::Hub>,
     projects: Arc<projects::Picker>,
     push: Option<Arc<Mutex<crate::push::Store>>>,
 }
@@ -89,9 +90,16 @@ impl App {
         let push = settings.push.clone();
         App {
             settings,
+            hub: Arc::new(crate::hub::Hub::new()),
             projects: Arc::new(projects::Picker::new(projects::Settings::from_env())),
             push,
         }
+    }
+
+    fn running(settings: Arc<Settings>) -> App {
+        let app = App::over(Arc::clone(&settings));
+        app.hub.start(settings);
+        app
     }
 }
 
@@ -189,6 +197,10 @@ async fn handle(
         (Route::Prompt, &Method::GET | &Method::HEAD) | (Route::Stream, &Method::GET) => {
             query.pane.as_deref()
         }
+        (Route::Api, &Method::GET) if matches!(uri.path(), "/api/session" | "/api/message") => {
+            query.pane.as_deref()
+        }
+        (Route::FilesPreview, &Method::GET | &Method::HEAD) => query.pane.as_deref(),
         _ => None,
     };
     if let Some(qualified) = query_pane
@@ -201,7 +213,7 @@ async fn handle(
     }
     if matches!(
         route,
-        Route::Resize | Route::Answer | Route::Send | Route::Kill
+        Route::Resize | Route::Answer | Route::Send | Route::Kill | Route::FilesResolve
     ) && method == Method::POST
     {
         let limit = if route == Route::Resize {
@@ -216,14 +228,16 @@ async fn handle(
             }
             Err(_) => return refused(StatusCode::BAD_REQUEST, "bad body"),
         };
-        let qualified = json::parse(core::str::from_utf8(&bytes).unwrap_or(""))
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("pane")
-                    .and_then(json::Value::text)
-                    .map(str::to_owned)
-            });
+        let parsed = json::parse(core::str::from_utf8(&bytes).unwrap_or(""));
+        if route == Route::FilesResolve && parsed.is_err() {
+            return refused(StatusCode::BAD_REQUEST, "bad json");
+        }
+        let qualified = parsed.ok().and_then(|value| {
+            value
+                .get("pane")
+                .and_then(json::Value::text)
+                .map(str::to_owned)
+        });
         if let Some(base) = qualified.as_deref().and_then(|id| remote(&settings, id)) {
             return forward(&settings, base, &method, &uri, &bytes).await;
         }
@@ -238,7 +252,9 @@ async fn handle(
         Route::Asset(asset) if method == Method::GET || method == Method::HEAD => {
             serve_asset(asset)
         }
-        Route::Panes if method == Method::GET || method == Method::HEAD => panes(&settings).await,
+        Route::Panes if method == Method::GET || method == Method::HEAD => {
+            panes(&settings, &app.hub).await
+        }
         Route::Pane if method == Method::GET || method == Method::HEAD => {
             terminal(&settings, &query).await
         }
@@ -278,12 +294,13 @@ async fn handle(
         Route::Voice if method == Method::GET || method == Method::HEAD => {
             json_body(settings.voice.probe().await.body())
         }
-        Route::Overview if method == Method::GET || method == Method::HEAD => {
-            json_owned(StatusCode::OK, crate::overview::body(&settings).await)
-        }
+        Route::Overview if method == Method::GET || method == Method::HEAD => json_owned(
+            StatusCode::OK,
+            crate::overview::body(&settings, &app.hub).await,
+        ),
         // Like the transcript stream, this is GET only: a HEAD on a body that
         // never ends would promise a lengthless response that cannot finish.
-        Route::Events if method == Method::GET => events(settings),
+        Route::Events if method == Method::GET => events(settings, Arc::clone(&app.hub)),
         Route::Send if method == Method::POST => send(&settings, body).await,
         Route::Api if method == Method::POST => push_write(&app, uri.path(), body).await,
         // GET only, no HEAD: every other read answers HEAD from its GET
@@ -371,12 +388,29 @@ async fn forward(
         .map(|value| value.as_str())
         .unwrap_or_else(|| uri.path());
     match crate::peers::forward(base, &settings.token, method.as_str(), path, body).await {
-        Ok(answer) => build(
-            StatusCode::from_u16(answer.status).unwrap_or(StatusCode::BAD_GATEWAY),
-            "application/json",
-            Body::from(answer.body),
-            |response| response,
-        ),
+        Ok(answer) => {
+            let mut response = Response::builder()
+                .status(StatusCode::from_u16(answer.status).unwrap_or(StatusCode::BAD_GATEWAY))
+                .header(
+                    header::CONTENT_TYPE,
+                    answer
+                        .content_type
+                        .unwrap_or_else(|| HeaderValue::from_static("application/json")),
+                )
+                .header(header::CACHE_CONTROL, "no-store");
+            if let Some(value) = answer.content_disposition {
+                response = response.header(header::CONTENT_DISPOSITION, value);
+            }
+            if let Some(value) = answer.x_content_type_options {
+                response = response.header(header::X_CONTENT_TYPE_OPTIONS, value);
+            }
+            if let Some(value) = answer.content_security_policy {
+                response = response.header(header::CONTENT_SECURITY_POLICY, value);
+            }
+            response
+                .body(Body::from(answer.body))
+                .expect("peer response headers were parsed by http")
+        }
         Err(why) => refused(StatusCode::BAD_GATEWAY, &format!("peer unreachable: {why}")),
     }
 }
@@ -532,7 +566,7 @@ fn log_in(settings: &Settings, query: &Query) -> Response {
 /// serving, and belongs to the ticket that retires that daemon. The field is
 /// here now because the alternative — adding it later — means every endpoint
 /// written in between decides for itself what a failure looks like.
-async fn panes(settings: &Settings) -> Response {
+async fn panes(settings: &Settings, hub: &crate::hub::Hub) -> Response {
     let here = settings.peers.here().name();
     let body = match settings.tmux.panes(here).await {
         Ok(panes) => ayeaye_core::tmux::panes_body(here, &panes, None),
@@ -546,6 +580,7 @@ async fn panes(settings: &Settings) -> Response {
             ayeaye_core::tmux::panes_body(here, &[], Some(&trouble.to_string()))
         }
     };
+    let body = ayeaye_core::overview::panes(&body, &hub.hosts());
     build(
         StatusCode::OK,
         "application/json",
@@ -826,8 +861,8 @@ fn streaming(frames: crate::transcript::Frames) -> Response {
 
 /// The overview as server-sent snapshots, with the same transport properties
 /// as a transcript stream.
-fn events(settings: Arc<Settings>) -> Response {
-    event_stream(crate::overview::frames(settings))
+fn events(settings: Arc<Settings>, hub: Arc<crate::hub::Hub>) -> Response {
+    event_stream(crate::overview::frames(settings, hub))
 }
 
 fn event_stream(
@@ -1361,6 +1396,7 @@ mod tests {
     use axum::body::Body;
     use axum::extract::State;
     use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+    use std::process::Command;
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1397,6 +1433,160 @@ mod tests {
             HeaderValue::from_static("shared-secret"),
         );
         headers
+    }
+
+    async fn authenticated_body(app: App, path: &str) -> String {
+        let response = handle(
+            State(app),
+            Method::GET,
+            path.parse().expect("a public API path"),
+            authenticated_headers(),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        String::from_utf8(
+            axum::body::to_bytes(response.into_body(), 32 * 1024)
+                .await
+                .expect("an API body")
+                .to_vec(),
+        )
+        .expect("JSON is text")
+    }
+
+    #[test]
+    fn overview_host_grouping_uses_ascii_identity() {
+        let source = include_str!("../../../share/app.html");
+        let start = source
+            .find("function sameHost")
+            .expect("the app has one host identity helper");
+        let end = source[start..].find("\n}").expect("the helper ends") + 2;
+        let helper = &source[start..start + end];
+        let harness = format!(
+            r#"{helper}
+if (!sameHost('SPOKE', 'spoke') || sameHost('Å', 'å')) throw new Error('ASCII fold');
+const groups = ['Å', 'å', 'SPOKE'].map(host =>
+  ['Å/%1', 'å/%2', 'spoke/%3'].filter(pane => sameHost(pane.split('/', 1)[0], host)));
+if (JSON.stringify(groups) !== JSON.stringify([['Å/%1'], ['å/%2'], ['spoke/%3']])) throw new Error('misattributed pane');"#
+        );
+        let status = Command::new("node")
+            .args(["-e", &harness])
+            .status()
+            .expect("Node runs the shipped overview host grouping");
+        assert!(status.success());
+    }
+
+    #[tokio::test]
+    async fn a_spoke_event_snapshot_reaches_both_public_overviews_and_recovers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake spoke");
+        let address = listener.local_addr().expect("fake spoke address");
+        let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+        let (drop_tx, drop_rx) = tokio::sync::oneshot::channel();
+        let (second_tx, second_rx) = tokio::sync::oneshot::channel();
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+        let spoke = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("hub subscribes");
+            let mut request = [0; 1024];
+            let read = stream.read(&mut request).await.expect("read subscription");
+            let received = String::from_utf8_lossy(&request[..read]);
+            assert!(received.starts_with("GET /api/events HTTP/1.1\r\n"));
+            assert!(received.contains("\r\nX-Voice-Token: shared-secret\r\n"));
+            let first = "event: snapshot\ndata: {\"host\":\"spoke\",\"panes\":[{\"id\":\"spoke/%1\",\"session\":\"work\"}]}\n\n";
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:X}\r\n{first}\r\n",
+                        first.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .expect("send first snapshot");
+            first_tx.send(()).expect("hub is waiting");
+            drop_rx.await.expect("drop first stream");
+            stream
+                .write_all(b"0\r\n\r\n")
+                .await
+                .expect("end first stream");
+            drop(stream);
+
+            let (mut stream, _) = listener.accept().await.expect("hub reconnects");
+            let read = stream.read(&mut request).await.expect("read subscription");
+            let received = String::from_utf8_lossy(&request[..read]);
+            assert!(received.starts_with("GET /api/events HTTP/1.1\r\n"));
+            let second = "event: snapshot\ndata: {\"host\":\"spoke\",\"panes\":[{\"id\":\"spoke/%2\",\"session\":\"work\"}]}\n\n";
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:X}\r\n{second}\r\n",
+                        second.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .expect("send recovered snapshot");
+            second_tx.send(()).expect("hub is waiting");
+            finish_rx.await.expect("finish recovered stream");
+        });
+        let mut settings = peer_settings(&format!("http://{address}/"));
+        Arc::make_mut(&mut settings).tmux =
+            crate::tmux::Tmux::spelled(&["false"], Duration::from_secs(1));
+        let app = App::over(Arc::clone(&settings));
+        app.hub.start(settings);
+        first_rx.await.expect("spoke receives subscription");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while app.hub.hosts()[0].panes.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("hub receives first snapshot");
+
+        for path in ["/api/overview", "/api/panes"] {
+            let body = authenticated_body(app.clone(), path).await;
+            assert!(
+                body.contains(r#""id":"spoke/%1","session":"work""#),
+                "{path}: {body}"
+            );
+        }
+
+        drop_tx.send(()).expect("spoke keeps first stream");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !app.hub.hosts()[0].panes.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("ended stream removes stale cards");
+        for path in ["/api/overview", "/api/panes"] {
+            let body = authenticated_body(app.clone(), path).await;
+            assert!(!body.contains("spoke/%1"), "{path}: {body}");
+            assert!(body.contains("peer event stream ended"), "{path}: {body}");
+        }
+
+        second_rx.await.expect("spoke receives reconnection");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !app.hub.hosts()[0]
+                .panes
+                .iter()
+                .any(|pane| pane.contains("spoke/%2"))
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("hub receives recovered snapshot");
+        for path in ["/api/overview", "/api/panes"] {
+            let body = authenticated_body(app.clone(), path).await;
+            assert!(
+                body.contains(r#""id":"spoke/%2","session":"work""#),
+                "{path}: {body}"
+            );
+        }
+        finish_tx.send(()).expect("spoke keeps recovered stream");
+        spoke.await.expect("fake spoke finishes");
     }
 
     #[tokio::test]
@@ -1450,6 +1640,18 @@ mod tests {
         let address = listener.local_addr().expect("fake spoke address");
         let requests = [
             (Method::GET, "/api/pane?id=spoke%2F%257", ""),
+            (Method::GET, "/api/session?pane=spoke%2F%257", ""),
+            (Method::GET, "/api/message?pane=spoke%2F%257&ref=0%3A0", ""),
+            (
+                Method::GET,
+                "/api/files/preview?pane=spoke%2F%257&path=notes.md&line=2",
+                "",
+            ),
+            (
+                Method::POST,
+                "/api/files/resolve",
+                r#"{"pane":"spoke/%7","reference":"notes.md"}"#,
+            ),
             (
                 Method::POST,
                 "/api/resize",
@@ -1470,7 +1672,7 @@ mod tests {
         ];
         let spoke = tokio::spawn(async move {
             let mut requests = Vec::new();
-            for _ in 0..6 {
+            for _ in 0..10 {
                 let (mut stream, _) = listener.accept().await.expect("hub connects");
                 let mut request = Vec::new();
                 loop {
@@ -1515,6 +1717,11 @@ mod tests {
             .await;
             assert_eq!(response.status(), StatusCode::IM_A_TEAPOT, "{path}");
             assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                "application/json",
+                "{path}"
+            );
+            assert_eq!(
                 axum::body::to_bytes(response.into_body(), 1024)
                     .await
                     .unwrap(),
@@ -1532,6 +1739,126 @@ mod tests {
             assert!(request.starts_with(&format!("{method} {path} HTTP/1.1\r\n")));
             assert!(request.contains("\r\nX-Voice-Token: shared-secret\r\n"));
             assert!(request.ends_with(body));
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_previews_keep_their_safe_headers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake spoke");
+        let address = listener.local_addr().expect("fake spoke address");
+        let previews: [(&str, &str, &[u8], Option<&str>); 2] = [
+            ("photo.png", "image/png", b"\x89PNG\r\n", None),
+            (
+                "drawing.svg",
+                "image/svg+xml",
+                b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+                Some("sandbox; default-src 'none'"),
+            ),
+        ];
+        let spoke = tokio::spawn(async move {
+            for (path, content_type, body, policy) in previews {
+                let (mut stream, _) = listener.accept().await.expect("hub connects");
+                let mut request = [0; 1024];
+                let read = stream.read(&mut request).await.expect("read request");
+                let request = String::from_utf8_lossy(&request[..read]);
+                assert!(
+                    request.starts_with(&format!(
+                        "GET /api/files/preview?pane=spoke%2F%257&path={path} HTTP/1.1\r\n"
+                    )),
+                    "{request}"
+                );
+                assert!(request.contains("\r\nX-Voice-Token: shared-secret\r\n"));
+                let policy = policy
+                    .map(|value| format!("Content-Security-Policy: {value}\r\n"))
+                    .unwrap_or_default();
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Disposition: inline\r\nX-Content-Type-Options: nosniff\r\n{policy}Content-Length: 999\r\nConnection: close\r\nSet-Cookie: no\r\nX-Unrelated: no\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .expect("send headers");
+                stream.write_all(body).await.expect("send preview");
+            }
+        });
+        let settings = peer_settings(&format!("http://{address}/"));
+
+        for (path, content_type, body, policy) in previews {
+            let response = handle(
+                State(App::over(Arc::clone(&settings))),
+                Method::GET,
+                format!("/api/files/preview?pane=spoke%2F%257&path={path}")
+                    .parse()
+                    .unwrap(),
+                authenticated_headers(),
+                Body::empty(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], content_type);
+            assert_eq!(response.headers()[header::CONTENT_DISPOSITION], "inline");
+            assert_eq!(
+                response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+                "nosniff"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CONTENT_SECURITY_POLICY)
+                    .and_then(|value| value.to_str().ok()),
+                policy
+            );
+            assert!(response.headers().get(header::CONTENT_LENGTH).is_none());
+            assert!(response.headers().get(header::SET_COOKIE).is_none());
+            assert!(response.headers().get("x-unrelated").is_none());
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), 1024)
+                    .await
+                    .unwrap(),
+                body
+            );
+        }
+        spoke.await.expect("fake spoke finishes");
+    }
+
+    #[tokio::test]
+    async fn local_transcript_file_routes_stay_local() {
+        let mut settings = peer_settings("http://127.0.0.1:0");
+        Arc::make_mut(&mut settings).tmux =
+            crate::tmux::Tmux::spelled(&["false"], Duration::from_secs(1));
+        for (method, path, body, status) in [
+            (
+                Method::GET,
+                "/api/message?pane=hub%2F%257&ref=0%3A0",
+                "",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                Method::GET,
+                "/api/files/preview?pane=hub%2F%257&path=notes.md",
+                "",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                Method::POST,
+                "/api/files/resolve",
+                r#"{"pane":"hub/%7","reference":"notes.md"}"#,
+                StatusCode::OK,
+            ),
+        ] {
+            let response = handle(
+                State(App::over(Arc::clone(&settings))),
+                method,
+                path.parse().expect("valid URI"),
+                authenticated_headers(),
+                Body::from(body),
+            )
+            .await;
+            assert_eq!(response.status(), status, "{path}");
         }
     }
 
@@ -1688,10 +2015,19 @@ mod tests {
     #[tokio::test]
     async fn remote_reads_keep_their_get_and_head_methods() {
         let settings = peer_settings("http://127.0.0.1:0");
-        for path in ["/api/pane?id=spoke%2F%257", "/api/prompt?pane=spoke%2F%257"] {
+        for (method, path) in [
+            (Method::POST, "/api/pane?id=spoke%2F%257"),
+            (Method::POST, "/api/prompt?pane=spoke%2F%257"),
+            (Method::POST, "/api/message?pane=spoke%2F%257&ref=0%3A0"),
+            (
+                Method::POST,
+                "/api/files/preview?pane=spoke%2F%257&path=notes.md",
+            ),
+            (Method::GET, "/api/files/resolve?pane=spoke%2F%257"),
+        ] {
             let response = handle(
                 State(App::over(Arc::clone(&settings))),
-                Method::POST,
+                method,
                 path.parse().unwrap(),
                 authenticated_headers(),
                 Body::empty(),

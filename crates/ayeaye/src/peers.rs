@@ -5,16 +5,22 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use axum::http::HeaderValue;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 const CONNECT_LIMIT: Duration = Duration::from_secs(5);
 const TOTAL_LIMIT: Duration = Duration::from_secs(30);
 const MAX_REPLY: usize = 32 << 20;
+const MAX_HEADERS: usize = 64 << 10;
 
 #[derive(Debug)]
 pub struct Reply {
     pub status: u16,
+    pub content_type: Option<HeaderValue>,
+    pub content_disposition: Option<HeaderValue>,
+    pub x_content_type_options: Option<HeaderValue>,
+    pub content_security_policy: Option<HeaderValue>,
     pub body: Vec<u8>,
 }
 
@@ -182,7 +188,7 @@ pub async fn stream(
         if let Some(split) = raw.windows(4).position(|part| part == b"\r\n\r\n") {
             break split;
         }
-        if raw.len() > 64 * 1024 {
+        if raw.len() > MAX_HEADERS {
             return Err(Unreachable("peer returned oversized HTTP headers".into()));
         }
         let read = stream
@@ -242,15 +248,51 @@ async fn exchange(
     if raw.len() > MAX_REPLY {
         return Err(Unreachable("peer response was too large".into()));
     }
+    reply(&raw)
+}
+
+fn reply(raw: &[u8]) -> Result<Reply, Unreachable> {
     let split = raw
         .windows(4)
         .position(|part| part == b"\r\n\r\n")
         .ok_or_else(|| Unreachable("peer returned a malformed HTTP response".into()))?;
-    let status = status(&String::from_utf8_lossy(&raw[..split]))?;
-    Ok(Reply {
-        status,
+    if split > MAX_HEADERS {
+        return Err(Unreachable("peer returned oversized HTTP headers".into()));
+    }
+    let head = &raw[..split];
+    let mut reply = Reply {
+        status: status(&String::from_utf8_lossy(head))?,
+        content_type: None,
+        content_disposition: None,
+        x_content_type_options: None,
+        content_security_policy: None,
         body: raw[split + 4..].to_vec(),
-    })
+    };
+    for line in head.split(|byte| *byte == b'\n').skip(1) {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(split) = line.iter().position(|byte| *byte == b':') else {
+            continue;
+        };
+        let (name, value) = (&line[..split], line[split + 1..].trim_ascii());
+        let target = if name.eq_ignore_ascii_case(b"content-type") {
+            &mut reply.content_type
+        } else if name.eq_ignore_ascii_case(b"content-disposition") {
+            &mut reply.content_disposition
+        } else if name.eq_ignore_ascii_case(b"x-content-type-options") {
+            &mut reply.x_content_type_options
+        } else if name.eq_ignore_ascii_case(b"content-security-policy") {
+            &mut reply.content_security_policy
+        } else {
+            continue;
+        };
+        if target.is_none() {
+            *target = Some(
+                HeaderValue::from_bytes(value)
+                    .map_err(|_| Unreachable("peer returned invalid HTTP headers".into()))?,
+            );
+        }
+    }
+    Ok(reply)
 }
 
 async fn connect(
@@ -335,5 +377,31 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error.0, "peer URL must not contain a path");
+    }
+
+    #[test]
+    fn reply_keeps_only_valid_preview_headers() {
+        let reply = super::reply(
+            b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Disposition: inline\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: sandbox; default-src 'none'\r\nSet-Cookie: nope\r\n\r\nbytes",
+        )
+        .unwrap();
+        assert_eq!(reply.content_type.unwrap(), "image/png");
+        assert_eq!(reply.content_disposition.unwrap(), "inline");
+        assert_eq!(reply.x_content_type_options.unwrap(), "nosniff");
+        assert_eq!(
+            reply.content_security_policy.unwrap(),
+            "sandbox; default-src 'none'"
+        );
+        assert_eq!(reply.body, b"bytes");
+
+        let error =
+            super::reply(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\x01\r\n\r\n").unwrap_err();
+        assert_eq!(error.0, "peer returned invalid HTTP headers");
+
+        let mut oversized = b"HTTP/1.1 200 OK\r\nX: ".to_vec();
+        oversized.extend(std::iter::repeat_n(b'x', super::MAX_HEADERS));
+        oversized.extend(b"\r\n\r\n");
+        let error = super::reply(&oversized).unwrap_err();
+        assert_eq!(error.0, "peer returned oversized HTTP headers");
     }
 }

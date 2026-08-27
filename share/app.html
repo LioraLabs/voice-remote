@@ -187,6 +187,11 @@
   #ov{flex:1;overflow:auto;padding:8px 14px 32px;display:none;
       -webkit-overflow-scrolling:touch}
   #ov.show{display:block}
+  .host{margin:18px 0}
+  .host:first-child{margin-top:2px}
+  .host-title{color:var(--faint);font:11px var(--mono);margin:0;padding:0 2px 7px}
+  .host-error{color:var(--red);font-size:12px;padding:0 2px 8px}
+  #ovstatus{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
   /* Each card sits on a rail with a kill button hiding under its right edge;
      swiping the card left uncovers it. The card slides with transform so the
      reveal never reflows the list. */
@@ -508,6 +513,7 @@
     </div>
     <div id="plist"></div>
   </div>
+  <div id="ovstatus" role="status" aria-live="polite"></div>
   <div id="ovlist"></div>
 </div>
 <pre id="out">select a pane…</pre>
@@ -1229,6 +1235,17 @@ function buildAsk(p, prompt){
 // line at once.
 const STALE_AFTER = 300;
 
+// Registry host identity folds ASCII only; Unicode case folding would merge
+// distinct configured names such as Å and å.
+function sameHost(left, right){
+  if(left.length !== right.length) return false;
+  for(let i=0; i<left.length; i++){
+    const a=left.charCodeAt(i), b=right.charCodeAt(i);
+    if((a>=65 && a<=90 ? a+32 : a) !== (b>=65 && b<=90 ? b+32 : b)) return false;
+  }
+  return true;
+}
+
 async function loadOverview(){
   let d;
   try{
@@ -1239,8 +1256,25 @@ async function loadOverview(){
   catch(e){ return; }
   if(!d || !Array.isArray(d.panes)) return;
   if('voice' in d) setVoice(d.voice);
+  const hosts = d.hosts || [{host:d.host}];
+  const errors = hosts.filter(h=>h.error).map(h=>h.host + ': ' + h.error).join('; ');
+  if($('#ovstatus').textContent !== errors) $('#ovstatus').textContent = errors;
   const box = $('#ovlist'); box.innerHTML = '';
-  d.panes.forEach(p=>{
+  hosts.forEach((h, index)=>{
+    const group = document.createElement('section');
+    group.className = 'host';
+    const title = document.createElement('h2');
+    title.className = 'host-title';
+    title.id = 'host-' + index;
+    title.textContent = h.host === d.host ? h.host + ' (this machine)' : h.host;
+    group.setAttribute('aria-labelledby', title.id);
+    group.appendChild(title);
+    if(h.error){
+      const error = document.createElement('div');
+      error.className = 'host-error'; error.textContent = h.error;
+      group.appendChild(error);
+    }
+    d.panes.filter(p=>sameHost(p.id.split('/', 1)[0], h.host)).forEach(p=>{
     const el = document.createElement('div');
     el.className = 'card' + (p.id===sel ? ' cur' : '') +
                    (p.state ? ' '+p.state : '') +
@@ -1303,9 +1337,11 @@ async function loadOverview(){
       wrap.classList.add('open');
       el.style.transform = 'translateX(-84px)';
     }
-    box.appendChild(wrap);
+      group.appendChild(wrap);
+    });
+    box.appendChild(group);
   });
-  if(!d.panes.length) box.innerHTML =
+  if(!d.panes.length && !hosts.some(h=>h.error)) box.innerHTML =
     '<div class="empty">'+
     '<svg width="34" height="34" viewBox="0 0 24 24" fill="none" '+
     'stroke="currentColor" stroke-width="1.5" stroke-linecap="round" '+

@@ -23,6 +23,7 @@ pub mod dictate;
 pub mod files;
 pub mod fit;
 pub mod health;
+pub mod hub;
 pub mod models;
 pub mod notify;
 pub mod overview;
