@@ -17,6 +17,7 @@
 //! the thing it is an allow-list for.
 
 use crate::json;
+use crate::risk;
 
 /// One option the pane is offering.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,6 +294,11 @@ pub fn body(prompt: Option<&Prompt>) -> String {
 /// Split from [`body`] because the overview carries the same object as a
 /// field of every pane's card, where the wrapper would be a second spelling
 /// of the shape `share/app.html` reads.
+///
+/// `risk` is computed here rather than carried on [`Prompt`] itself, which is
+/// what lets both this endpoint and the overview's card carry it without a
+/// second `capture-pane`: [`risk::classify`] is a pure function of the same
+/// question and options already in hand, so there is nothing to fetch.
 pub fn object(prompt: &Prompt) -> String {
     let mut out = format!(
         r#"{{"question":{},"options":["#,
@@ -308,7 +314,10 @@ pub fn object(prompt: &Prompt) -> String {
             json::string(&choice.label)
         ));
     }
-    out.push_str("]}");
+    out.push_str(&format!(
+        r#"],"risk":{}}}"#,
+        json::string(risk::classify(prompt).as_str())
+    ));
     out
 }
 
@@ -702,6 +711,10 @@ mod tests {
     // not stopped on anything answers a null prompt rather than an error: the
     // page clears its card on a null and keeps the last one on a failure, and
     // those are opposite instructions.
+    //
+    // "Hook range?" names no recognized action at all, so `risk` lands
+    // `desk` by the refusal bias's last rule — proof the field is on the
+    // wire, not proof of any one marker.
     #[test]
     fn the_body_carries_the_question_and_a_card_per_option() {
         assert_eq!(body(None), r#"{"prompt":null}"#);
@@ -724,7 +737,7 @@ mod tests {
                 r#"{"prompt":{"question":"Hook range?","options":["#,
                 r#"{"key":"1","label":"Explicit"},"#,
                 r#"{"key":"2","label":"Span it"}"#,
-                r#"]}}"#,
+                r#"],"risk":"desk"}}"#,
             )
         );
     }
@@ -745,7 +758,7 @@ mod tests {
             body(Some(&prompt)),
             concat!(
                 r#"{"prompt":{"question":"say \"hi\"","options":["#,
-                r#"{"key":"1","label":"a\u001b[31mb"}]}}"#,
+                r#"{"key":"1","label":"a\u001b[31mb"}],"risk":"desk"}}"#,
             )
         );
     }

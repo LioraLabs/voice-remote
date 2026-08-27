@@ -318,7 +318,8 @@ mod tests {
 
     // AYEAYE-49 — the body, field by field: the pane's own fields, then what
     // is known, null where nothing is, and the voice verdict the page greys
-    // the talk button by.
+    // the talk button by. `"prompt":null` carries no `risk` at all — there is
+    // no prompt to classify.
     #[test]
     fn the_body_carries_every_field_the_daemon_sends() {
         let mut with_prompt = agent("%1", State::Waiting, 42);
@@ -338,18 +339,37 @@ mod tests {
     }
 
     // AYEAYE-49 — a blocked card carries its question, in the shape
-    // `share/app.html` reads off `/api/prompt`.
+    // `share/app.html` reads off `/api/prompt`. "Hook range?" names no
+    // recognized action, so `risk` lands `desk` by the refusal bias's last
+    // rule — a real classifier test lives in `risk`, this one only proves
+    // the field rides along on the card.
     #[test]
     fn a_blocked_card_carries_its_question() {
         let cards = vec![Card::of(pane("%1", "sh"), None, Some(question()))];
         let text = body(&host(), &cards, false, None);
         assert!(
             text.contains(
-                r#""state":"blocked","age":null,"last":"","prompt":{"question":"Hook range?","options":[{"key":"1","label":"Yes"}]},"summary":null"#
+                r#""state":"blocked","age":null,"last":"","prompt":{"question":"Hook range?","options":[{"key":"1","label":"Yes"}],"risk":"desk"},"summary":null"#
             ),
             "{text}"
         );
         assert!(text.ends_with(r#""voice":false}"#), "{text}");
+    }
+
+    // And a card whose prompt is recognized as safe: `risk` reads `voice`,
+    // proving the field is not pinned to `desk` by accident.
+    #[test]
+    fn a_blocked_cards_risk_reflects_a_recognized_safe_prompt() {
+        let voice_prompt = Prompt {
+            question: "Bash command ls -la Do you want to proceed?".to_string(),
+            options: vec![Choice {
+                key: "1".to_string(),
+                label: "Yes".to_string(),
+            }],
+        };
+        let cards = vec![Card::of(pane("%1", "sh"), None, Some(voice_prompt))];
+        let text = body(&host(), &cards, false, None);
+        assert!(text.contains(r#""risk":"voice""#), "{text}");
     }
 
     // AYEAYE-49 — a tmux that could not be asked is an empty list carrying

@@ -22,6 +22,7 @@ use ayeaye_core::json;
 use ayeaye_core::pane;
 use ayeaye_core::peer::PaneId;
 use ayeaye_core::prompt;
+use ayeaye_core::risk::{self, Verdict};
 use ayeaye_core::tmux::Pane;
 use ayeaye_core::vocab;
 
@@ -773,6 +774,15 @@ async fn answer(settings: &Settings, body: Body) -> Response {
     let Some(key) = prompt::press(named) else {
         return refused(StatusCode::BAD_REQUEST, "bad key");
     };
+    // The verdict is recomputed here, from a fresh capture, rather than taken
+    // from anything the request carries: a client that could hand this
+    // endpoint its own "safe to press" would not need the gate at all. See
+    // `desk_gate_for_answer`.
+    if from_voice(&asked)
+        && let Some(refusal) = desk_gate_for_answer(settings, &pane).await
+    {
+        return refusal;
+    }
     match settings.tmux.press(&pane, key).await {
         Ok(()) => body_of(
             StatusCode::OK,
@@ -806,6 +816,14 @@ async fn send(settings: &Settings, body: Body) -> Response {
             "text cannot carry control characters",
         );
     };
+    // Same recomputed verdict as `/api/answer`, and the same reason: a
+    // request cannot be trusted to declare its own text safe to type. See
+    // `desk_gate_for_send` for the one way this gate differs from that one.
+    if from_voice(&asked)
+        && let Some(refusal) = desk_gate_for_send(settings, &pane).await
+    {
+        return refusal;
+    }
     if let Err(trouble) = settings.tmux.type_text(&pane, text).await {
         return refused(StatusCode::INTERNAL_SERVER_ERROR, &trouble.to_string());
     }
@@ -815,6 +833,102 @@ async fn send(settings: &Settings, body: Body) -> Response {
         return refused(StatusCode::INTERNAL_SERVER_ERROR, &trouble.to_string());
     }
     body_of(StatusCode::OK, r#"{"ok":true}"#.to_string())
+}
+
+/// Whether this request declared itself spoken into a phone rather than
+/// typed at a desk.
+///
+/// Exactly `"origin":"voice"`, and nothing softer: a body that leaves the
+/// field out, misspells it, or sends any other value is not voice-originated
+/// and takes today's path unchanged, byte for byte. No existing client says
+/// this — the field is new — so nothing that ships today is affected, and
+/// nothing a client fails to send can accidentally *widen* what voice may
+/// do.
+fn from_voice(asked: &json::Value) -> bool {
+    text_of(asked, "origin") == "voice"
+}
+
+/// What a voice-originated write finds when it looks at a pane's screen
+/// before acting on it: whether there is even a readable prompt there, and
+/// if so, how risky it is.
+///
+/// `/api/answer` and `/api/send` disagree about what an unreadable screen or
+/// one with no prompt on it should mean — pressing a key only makes sense
+/// *at* a prompt, but typing a sentence with no prompt in front of it is
+/// ordinary dictated chat — so this stops at the fact and leaves the verdict
+/// to each endpoint's own gate below, rather than answering with a
+/// [`Response`] of its own.
+enum Screen {
+    /// The capture itself failed. Neither endpoint can say anything about a
+    /// screen it never managed to look at.
+    Unreadable,
+    /// A screen [`prompt::read`] found no prompt on.
+    NoPrompt,
+    /// A prompt, already classified.
+    Prompt(Verdict),
+}
+
+async fn screen_of(settings: &Settings, pane: &Pane) -> Screen {
+    match settings.tmux.capture(pane).await {
+        Err(_) => Screen::Unreadable,
+        Ok(raw) => match prompt::read(&raw) {
+            Some(found) => Screen::Prompt(risk::classify(&found)),
+            None => Screen::NoPrompt,
+        },
+    }
+}
+
+/// The refusal a voice-originated `/api/answer` earns before it presses
+/// anything, or `None` if it may proceed.
+///
+/// Every branch here is a refusal to press, and that is deliberate: a prompt
+/// this endpoint could not even look at, no prompt on screen at all — the
+/// refusal bias `ayeaye_core::risk` documents on itself, "over-conservative
+/// is the failure mode this module is allowed to have" — or a prompt
+/// [`risk::classify`] read straight off the same capture and put in the
+/// `desk` bin. The verdict is never taken from the request, because a
+/// request that could tell this endpoint its own answer was safe would make
+/// the gate decorative rather than a gate.
+async fn desk_gate_for_answer(settings: &Settings, pane: &Pane) -> Option<Response> {
+    match screen_of(settings, pane).await {
+        Screen::Unreadable => Some(refused(
+            StatusCode::FORBIDDEN,
+            "desk-only: could not look at the screen to answer by voice",
+        )),
+        Screen::NoPrompt => Some(refused(
+            StatusCode::FORBIDDEN,
+            "desk-only: no prompt on screen to answer by voice",
+        )),
+        Screen::Prompt(Verdict::Desk) => Some(refused(
+            StatusCode::FORBIDDEN,
+            "desk-only: this prompt cannot be answered by voice",
+        )),
+        Screen::Prompt(Verdict::Voice | Verdict::Confirm) => None,
+    }
+}
+
+/// The refusal a voice-originated `/api/send` earns before it types
+/// anything, or `None` if it may proceed.
+///
+/// Deliberately not [`desk_gate_for_answer`]'s gate: a screen with no prompt
+/// on it is not this endpoint's business to refuse. Typing with nothing to
+/// answer in front of it is dictated chat, not an answer to a prompt — a
+/// pane can always be talked to, whether or not anything is asking it a
+/// question — so `Screen::NoPrompt` proceeds here where it refuses in
+/// `/api/answer`. That asymmetry is the one difference between the two
+/// gates and is intentional rather than an oversight to reconcile.
+async fn desk_gate_for_send(settings: &Settings, pane: &Pane) -> Option<Response> {
+    match screen_of(settings, pane).await {
+        Screen::Unreadable => Some(refused(
+            StatusCode::FORBIDDEN,
+            "desk-only: could not look at the screen before typing by voice",
+        )),
+        Screen::Prompt(Verdict::Desk) => Some(refused(
+            StatusCode::FORBIDDEN,
+            "desk-only: this prompt cannot be answered by voice",
+        )),
+        Screen::NoPrompt | Screen::Prompt(Verdict::Voice | Verdict::Confirm) => None,
+    }
 }
 
 /// A clip of audio, transcribed and cleaned up.

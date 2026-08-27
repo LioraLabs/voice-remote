@@ -2800,6 +2800,319 @@ async fn only_a_key_from_the_allow_list_can_be_pressed() {
     );
 }
 
+/// A permission prompt whose text `ayeaye_core::risk::classify` puts in the
+/// `desk` bin: `rm` is one of its destructive markers.
+const DESK_PROMPT: &str = "Bash command rm -rf build/ Do you want to proceed?\n 1. Yes\n 2. No\n Enter to select . Esc to cancel\n";
+
+/// A permission prompt classified `voice`: `test` is one of the confidently
+/// read-only markers, and nothing here is destructive.
+const VOICE_PROMPT: &str = "Bash command cargo test -p ayeaye Do you want to proceed?\n 1. Yes\n 2. No\n Enter to select . Esc to cancel\n";
+
+/// Paint a permission prompt into a pane and wait for it to settle: numbered
+/// options and a confirm/escape hint, the shape `prompt::read` needs to see
+/// anything there at all.
+async fn painted(tmux: &Private, pane: &str, prompt: &str) {
+    let bare = pane.split_once('/').expect("a qualified id").1;
+    tmux.tmux(&["send-keys", "-t", bare, "-l", "--", prompt]);
+    settles(tmux, pane, |said| said.contains("Esc to cancel")).await;
+}
+
+// A voice-originated answer to a desk-class prompt is refused before
+// anything is pressed. The verdict comes from a fresh capture this endpoint
+// takes for itself, not from anything the request said — a request cannot
+// upgrade its own risk by simply not asking.
+#[tokio::test]
+async fn a_voice_answer_to_a_desk_prompt_is_refused_and_presses_nothing() {
+    let Some((tmux, server, pane)) = server_on_its_own_tmux("voice-desk", "cat").await else {
+        eprintln!("skipped: no tmux on this machine");
+        return;
+    };
+    painted(&tmux, &pane, DESK_PROMPT).await;
+
+    let refusal = server
+        .write(
+            "/api/answer",
+            &format!(r#"{{"pane":"{pane}","key":"1","origin":"voice"}}"#),
+        )
+        .await;
+    assert_eq!(refusal.status, 403, "{}", refusal.body_text());
+    assert!(
+        refusal.body_text().contains("desk-only"),
+        "{}",
+        refusal.body_text()
+    );
+
+    let bare = pane.split_once('/').expect("a qualified id").1;
+    let screen = tmux.captured(bare);
+    assert!(
+        !screen.contains("Esc to cancel\n1"),
+        "the key reached the pane anyway: {screen:?}"
+    );
+}
+
+// The other side of the same gate: a voice answer to a prompt classified
+// `voice` proceeds exactly as a desk answer would. Also proves `/api/prompt`
+// carries the `risk` field this endpoint's gate is built on.
+#[tokio::test]
+async fn a_voice_answer_to_a_voice_prompt_presses_the_key() {
+    let Some((tmux, server, pane)) = server_on_its_own_tmux("voice-voice", "cat").await else {
+        eprintln!("skipped: no tmux on this machine");
+        return;
+    };
+    painted(&tmux, &pane, VOICE_PROMPT).await;
+
+    let asked = server
+        .request(
+            "GET",
+            &format!("/api/prompt?pane={}", encoded(&pane)),
+            &[("X-Voice-Token", TOKEN)],
+        )
+        .await;
+    assert_eq!(asked.status, 200);
+    assert!(
+        asked.body_text().contains(r#""risk":"voice""#),
+        "{}",
+        asked.body_text()
+    );
+
+    let answered = server
+        .write(
+            "/api/answer",
+            &format!(r#"{{"pane":"{pane}","key":"1","origin":"voice"}}"#),
+        )
+        .await;
+    assert_eq!(answered.status, 200, "{}", answered.body_text());
+    let screen = settles(&tmux, &pane, |said| said.contains("Esc to cancel\n1")).await;
+    assert!(
+        screen.contains("Esc to cancel\n1"),
+        "the key never reached the pane: {screen:?}"
+    );
+}
+
+// A request that never declared `origin: voice` is unaffected by any of
+// this: the same desk-class prompt, answered exactly as it always has been.
+#[tokio::test]
+async fn a_non_voice_answer_to_a_desk_prompt_is_unchanged() {
+    let Some((tmux, server, pane)) = server_on_its_own_tmux("desk-desk", "cat").await else {
+        eprintln!("skipped: no tmux on this machine");
+        return;
+    };
+    painted(&tmux, &pane, DESK_PROMPT).await;
+
+    let answered = server
+        .write("/api/answer", &format!(r#"{{"pane":"{pane}","key":"1"}}"#))
+        .await;
+    assert_eq!(answered.status, 200, "{}", answered.body_text());
+    let screen = settles(&tmux, &pane, |said| said.contains("Esc to cancel\n1")).await;
+    assert!(
+        screen.contains("Esc to cancel\n1"),
+        "the key never reached the pane: {screen:?}"
+    );
+}
+
+// The risk verdict is computed from the question and options `asked` already
+// has in hand — proof of that, rather than an assertion about it: a `tmux`
+// stand-in that logs every argv it is called with, in front of the real
+// binary, so a second `capture-pane` sneaking onto this path would show up in
+// the log instead of only costing a slower poll nobody was watching.
+#[tokio::test]
+async fn a_prompt_request_costs_exactly_one_capture_pane() {
+    if !common::have_tmux() {
+        eprintln!("skipped: no tmux on this machine");
+        return;
+    }
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    let socket = format!("ayeaye-capture-count-{}", std::process::id());
+    let real = |args: &[&str]| -> std::process::Output {
+        std::process::Command::new("tmux")
+            .args(["-f", "/dev/null", "-L", &socket])
+            .args(args)
+            .output()
+            .expect("the test's own tmux should run")
+    };
+
+    let started = real(&["new-session", "-d", "-s", "work", "-n", "answering", "cat"]);
+    assert!(
+        started.status.success(),
+        "the test's own tmux refused to start: {}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    // Killed on the way out whether the assertions below pass or not, for the
+    // same reason `common::Private` kills its server in `Drop`.
+    struct KillOnDrop(String);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("tmux")
+                .args(["-f", "/dev/null", "-L", &self.0, "kill-server"])
+                .output();
+        }
+    }
+    let _guard = KillOnDrop(socket.clone());
+
+    real(&[
+        "send-keys",
+        "-t",
+        "work:answering",
+        "-l",
+        "--",
+        VOICE_PROMPT,
+    ]);
+    for _ in 0..100 {
+        let captured = real(&["capture-pane", "-p", "-t", "work:answering"]);
+        if String::from_utf8_lossy(&captured.stdout).contains("Esc to cancel") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let listed = real(&["list-panes", "-t", "work:answering", "-F", "#{pane_id}"]);
+    let pane_id = String::from_utf8_lossy(&listed.stdout).trim().to_string();
+    assert!(pane_id.starts_with('%'), "not a pane id: {pane_id:?}");
+
+    // The shim: it logs the argv it is called with, then hands it straight
+    // to the real binary, so the server behind it runs exactly as it would
+    // against genuine tmux — the log is the only difference an observer can
+    // see.
+    let directory = scratch();
+    std::fs::create_dir_all(&directory).expect("a writable temporary directory");
+    let log = directory.join(format!("tmux-shim-{}.argv", std::process::id()));
+    let _ = std::fs::remove_file(&log);
+    let shim = directory.join(format!("tmux-shim-{}", std::process::id()));
+    let mut file = std::fs::File::create(&shim).expect("a written shim");
+    write!(
+        file,
+        "#!/bin/sh\necho \"$@\" >> {}\nexec tmux \"$@\"\n",
+        log.to_string_lossy()
+    )
+    .expect("a written shim");
+    drop(file);
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755))
+        .expect("a runnable shim");
+
+    let mut settings = settings_on_port(0);
+    settings.tmux = ayeaye::tmux::Tmux::spelled(
+        &[
+            shim.to_str().expect("a utf8 path"),
+            "-f",
+            "/dev/null",
+            "-L",
+            &socket,
+        ],
+        Duration::from_secs(10),
+    );
+    let server = Server::start(settings).await;
+
+    let qualified = format!("desktop/{pane_id}");
+    let asked = server
+        .request(
+            "GET",
+            &format!("/api/prompt?pane={}", encoded(&qualified)),
+            &[("X-Voice-Token", TOKEN)],
+        )
+        .await;
+    assert_eq!(asked.status, 200, "{}", asked.body_text());
+    assert!(
+        asked.body_text().contains(r#""risk":"voice""#),
+        "{}",
+        asked.body_text()
+    );
+
+    let lines: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let captures = lines
+        .iter()
+        .filter(|line| line.contains("capture-pane"))
+        .count();
+    assert_eq!(
+        captures, 1,
+        "expected exactly one capture-pane for one /api/prompt request, got: {lines:?}"
+    );
+}
+
+// The refusal bias, at the route: a voice answer to a pane with no prompt on
+// it at all cannot be pressed, because there is nothing here to have said
+// yes to.
+#[tokio::test]
+async fn a_voice_answer_with_no_prompt_on_screen_is_refused() {
+    let Some((_tmux, server, pane)) = server_on_its_own_tmux("voice-quiet", "cat").await else {
+        eprintln!("skipped: no tmux on this machine");
+        return;
+    };
+
+    let refusal = server
+        .write(
+            "/api/answer",
+            &format!(r#"{{"pane":"{pane}","key":"1","origin":"voice"}}"#),
+        )
+        .await;
+    assert_eq!(refusal.status, 403, "{}", refusal.body_text());
+    assert!(
+        refusal.body_text().contains("desk-only"),
+        "{}",
+        refusal.body_text()
+    );
+}
+
+// The same gate on `/api/send`: a voice-originated send to a desk-class
+// prompt types nothing.
+#[tokio::test]
+async fn a_voice_send_to_a_desk_prompt_is_refused_and_types_nothing() {
+    let Some((tmux, server, pane)) = server_on_its_own_tmux("voice-send-desk", "cat").await else {
+        eprintln!("skipped: no tmux on this machine");
+        return;
+    };
+    painted(&tmux, &pane, DESK_PROMPT).await;
+
+    let refusal = server
+        .write(
+            "/api/send",
+            &format!(r#"{{"pane":"{pane}","text":"hello","origin":"voice"}}"#),
+        )
+        .await;
+    assert_eq!(refusal.status, 403, "{}", refusal.body_text());
+    assert!(
+        refusal.body_text().contains("desk-only"),
+        "{}",
+        refusal.body_text()
+    );
+
+    let bare = pane.split_once('/').expect("a qualified id").1;
+    assert!(
+        !tmux.captured(bare).contains("hello"),
+        "text reached the pane anyway: {:?}",
+        tmux.captured(bare)
+    );
+}
+
+// The deliberate asymmetry: a voice send to a pane with no prompt on it is
+// composing, not answering, and stays possible. Pressing keys by voice only
+// makes sense at a prompt; typing by voice is the chat path.
+#[tokio::test]
+async fn a_voice_send_with_no_prompt_on_screen_still_types() {
+    let Some((tmux, server, pane)) = server_on_its_own_tmux("voice-send-quiet", "cat").await else {
+        eprintln!("skipped: no tmux on this machine");
+        return;
+    };
+
+    let typed = server
+        .write(
+            "/api/send",
+            &format!(r#"{{"pane":"{pane}","text":"hello","origin":"voice"}}"#),
+        )
+        .await;
+    assert_eq!(typed.status, 200, "{}", typed.body_text());
+    let screen = settles(&tmux, &pane, |said| said.contains("hello")).await;
+    assert!(
+        screen.contains("hello"),
+        "the text never reached the pane: {screen:?}"
+    );
+}
+
 // AYEAYE-48 — a body off a socket is whatever somebody wrote. Every way it can
 // be wrong is an answer rather than a panic, and the server is still serving
 // afterwards, which a worker that took the runtime down with it would not be.
