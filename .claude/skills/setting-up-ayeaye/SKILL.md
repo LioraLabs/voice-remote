@@ -62,6 +62,33 @@ user's hand or explicit say-so, and every file edit is shown first.
 Setup is re-runnable and keeps hand-edits to the settings file, so "run it
 again and read the report" is always a safe move.
 
+## Hub and satellite setup
+
+For the topology, roles, routing, and failure behavior, read
+[Multiple hosts: hub and satellites](../../../README.md#multiple-hosts-hub-and-satellites).
+
+Provision a satellite with `ayeaye setup`: choose **satellite**, then supply its
+name, Tailscale bind address, and the value copied from the hub's
+`~/.local/state/ayeaye/token`. Confirm that setup
+wrote `AYEAYE_ROLE=satellite`, `AYEAYE_NAME`, and `AYEAYE_BIND`. It deliberately
+skips model and service setup; start `ayeaye serve` by hand or with the user's
+existing service tooling. Do not provision a second token: every hub and
+satellite in one deployment uses the same `AYEAYE_TOKEN`.
+
+If this machine was a hub, remove `AYEAYE_PEERS` from its settings and restart
+any inherited ayeaye service after setup so it rereads the satellite role. The
+existing service remains useful; do not disable it merely because setup skips
+new service provisioning.
+
+On the hub, show the user the proposed `~/.config/ayeaye/env` edit before making
+it. Keep `AYEAYE_ROLE=hub`, set a distinct `AYEAYE_NAME`, and set
+`AYEAYE_PEERS` to comma-separated `name=http://tailnet-address:port` entries.
+Each entry name must exactly match that satellite's `AYEAYE_NAME`; use static
+Tailnet HTTP addresses, with no path. Restart the hub (`ayeaye service stop`,
+then `ayeaye service start`) and run `ayeaye check` there. Do not call setup
+complete until every peer check answers with the shared token and reports the
+configured name rather than a mismatch.
+
 ## Choosing a model
 
 **ayeaye does not download, store, size or run models.** It asks a llama-swap
@@ -100,4 +127,4 @@ the environment first (`AYEAYE_*`), then that file, then defaults — so an edit
 to the file is the durable move, and an `AYEAYE_*` variable wins over it.
 After changing bind, port, or hosts, restart the service (`ayeaye service
 stop`, then `start`) so the daemon rereads the file, and verify with
-`ayeaye check`. The full variable list is in `ayeaye --help`.
+`ayeaye check`.

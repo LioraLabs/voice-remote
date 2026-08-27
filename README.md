@@ -41,6 +41,50 @@ Setup normally installs and starts a user service. Open the address it prints,
 or run directly with `ayeaye serve`. The default is
 `http://127.0.0.1:8911`.
 
+## Multiple hosts: hub and satellites
+
+One ayeaye page can cover tmux sessions on several Tailnet machines. Run one
+**hub**—the server your phone opens—and stock `ayeaye serve` as a **satellite**
+on every other machine. Peer traffic is plain HTTP over the Tailnet, so list
+fixed Tailscale addresses rather than exposing satellites publicly or adding a
+discovery service.
+
+Use one `AYEAYE_TOKEN` for the whole deployment. On each satellite, run
+`ayeaye setup`, choose **satellite**, and enter its name, Tailscale bind address,
+and the value from the hub's `~/.local/state/ayeaye/token`. Satellite setup
+writes `AYEAYE_ROLE=satellite`,
+`AYEAYE_NAME`, and `AYEAYE_BIND`; it skips the service and model questions, so
+start it with `ayeaye serve` or manage it with your existing service tooling.
+The name becomes the host prefix on its pane ids.
+
+When converting an existing hub into a satellite, remove `AYEAYE_PEERS` from
+its settings and restart any inherited ayeaye service after setup. The service
+can keep running the satellite; the restart makes it reread the new role.
+
+On the hub, keep its role as `AYEAYE_ROLE=hub`, give it a distinct
+`AYEAYE_NAME`, and add the satellites to `~/.config/ayeaye/env` as a
+comma-separated `name=http://tailnet-address:port` registry:
+
+```sh
+AYEAYE_ROLE=hub
+AYEAYE_NAME=cachy
+AYEAYE_PEERS=desk=http://100.64.0.12:8911,gpu=http://100.64.0.13:8911
+```
+
+The name on the left of each `AYEAYE_PEERS` entry must exactly match that
+satellite's `AYEAYE_NAME`. Restart the hub after editing the file, then run
+`ayeaye check` on the hub. It authenticates to every satellite's `/api/panes`
+with the shared token, reports unreachable peers, and rejects name mismatches.
+
+The hub merges local and satellite sessions into the overview through each
+satellite's `/api/events` stream. Terminal, transcript, prompt, key, file, and
+session requests remain HTTP-proxied to the named host. An unreachable host
+stays visible with an error row, but stale session cards are removed. Project
+browsing and agent spawning can target any registered host. Notifications and
+voice processing run only on the hub: satellites neither push nor need
+llama-swap or `ffmpeg`; the hub transcribes and cleans speech, then routes the
+resulting text to the satellite.
+
 ## Run the room from your phone
 
 The sessions view derives live state from the agents and their panes—no agent
@@ -145,10 +189,9 @@ ayeaye model <ls|choose [speech|cleanup]|use [speech|cleanup] NAME>
 ayeaye dictate <host/pane> [client-pid]
 ```
 
-Run `ayeaye --help` for all settings. Configuration lives at
-`~/.config/ayeaye/env` by default; the access token lives at
-`~/.local/state/ayeaye/token`. `XDG_CONFIG_HOME` and `XDG_STATE_HOME` are
-respected.
+Configuration lives at `~/.config/ayeaye/env` by default; the access token
+lives at `~/.local/state/ayeaye/token`. `XDG_CONFIG_HOME` and `XDG_STATE_HOME`
+are respected.
 
 ## Build
 
