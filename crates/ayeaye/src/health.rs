@@ -544,9 +544,10 @@ impl<R: Runner> Asking<'_, R> {
             "curl".to_string(),
             "--silent".to_string(),
             "--show-error".to_string(),
-            "--fail-with-body".to_string(),
             "--max-time".to_string(),
             TIMEOUT.to_string(),
+            "--write-out".to_string(),
+            "\n%{http_code}".to_string(),
             "-K".to_string(),
             secret.path().to_string_lossy().into_owned(),
             "--".to_string(),
@@ -554,7 +555,14 @@ impl<R: Runner> Asking<'_, R> {
         ];
         let asked = self.runner.run(&argv);
         if asked.ok {
-            (Some(asked.output), None)
+            match asked.output.rsplit_once('\n') {
+                Some((body, status)) => match status.parse::<u16>() {
+                    Ok(200..=299) => (Some(body.to_string()), None),
+                    Ok(_) => (None, Some(body.trim().to_string())),
+                    Err(_) => (None, Some("curl returned no HTTP status".to_string())),
+                },
+                None => (None, Some("curl returned no HTTP status".to_string())),
+            }
         } else {
             (None, Some(asked.output))
         }
@@ -1209,12 +1217,12 @@ mod tests {
                 .to(
                     "http://gpu:8911/api/panes",
                     true,
-                    r#"{"host":"gpu","panes":[]}"#,
+                    "{\"host\":\"gpu\",\"panes\":[]}\n200",
                 )
                 .to(
                     "http://desk:8911/api/panes",
                     true,
-                    r#"{"host":"desktop","panes":[]}"#,
+                    "{\"host\":\"desktop\",\"panes\":[]}\n200",
                 )
                 .to("curl", true, "200"),
         );
@@ -1298,10 +1306,11 @@ mod tests {
         let mut asked = asking(
             &captured,
             Answers::default()
+                .to("denied=permission", true, "permission denied\n403")
                 .to(
                     "http://gpu:8911/api/panes",
-                    false,
-                    r#"{"error":"shared token refused"}"#,
+                    true,
+                    "{\"error\":\"shared token refused\"}\n401",
                 )
                 .to("curl", true, "200"),
         );
@@ -1318,14 +1327,14 @@ mod tests {
             check.detail.as_deref(),
             Some(r#"{"error":"shared token refused"}"#)
         );
-        assert!(
-            asked
-                .runner
-                .ran
-                .borrow()
-                .iter()
-                .any(|argv| argv.iter().any(|argument| argument == "--fail-with-body"))
+        assert_eq!(
+            asked.with_key_result("http://gpu:8911/api/panes?denied=permission"),
+            (None, Some("permission denied".to_string()))
         );
+        assert!(asked.runner.ran.borrow().iter().any(|argv| {
+            argv.windows(2)
+                .any(|arguments| arguments == ["--write-out", "\n%{http_code}"])
+        }));
         let _ = std::fs::remove_dir_all(root);
     }
 
