@@ -131,6 +131,35 @@ AYEAYE_LLAMA_SWAP=https://llama.example.test
 Cleanup is optional. Without `AYEAYE_CLEANUP_MODEL`, dictation types the raw
 transcript, which is what it degrades to when the model is unreachable anyway.
 
+## Butler
+
+`ayeaye butler` starts a deliberately constrained Pi session backed by
+llama-swap. Pi's built-in shell and file tools are disabled; the butler can read
+basic machine and service status, and can restart one systemd service only after
+you confirm the exact unit. The restart crosses sudo through ayeaye's validated
+root-only broker rather than through a general shell.
+
+When a cook-managed homelab checkout is present (`AYEAYE_BUTLER_HOMELAB`,
+default `~/dev/nas-management`), the butler also gets that repo's verb surface:
+fleet or per-service status and logs are free to read, every state-changing
+`cook <service> <action>` requires confirming the exact command, the operator
+runbooks are readable so the model follows the documented procedure instead of
+guessing, and it can push a note to the phone over ntfy or drop longer text to
+paste.gilbert.haus (every device gets the link). The system prompt is
+generated per machine from the services and runbooks that actually exist.
+
+```sh
+AYEAYE_BUTLER_BACKEND=https://llama.example.test \
+AYEAYE_BUTLER_MODEL=qwen3.6-35b-a3b \
+  ayeaye butler
+```
+
+The backend falls back to `AYEAYE_LLAMA_SWAP`, then
+`http://127.0.0.1:8080`. The model defaults to `qwen3.6-35b-a3b`; set
+`AYEAYE_BUTLER_PI` when `pi` is not on `PATH`. Pi must already be installed.
+Service restart currently supports Linux/systemd and uses ordinary sudo policy,
+so the terminal may ask for your password.
+
 The phone records in the web app. For dictation from another SSH client,
 `bin/voice-dictate-setup` prints the client-side setup and `bin/voice-agent`
 captures that device's microphone.

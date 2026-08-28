@@ -46,6 +46,7 @@ pub const LOOKED_FOR: &[&str] = &[
     "ffmpeg",
     "claude",
     "codex",
+    "pi",
     "cliban",
     "tailscale",
     "route",

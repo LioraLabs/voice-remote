@@ -91,12 +91,24 @@
   }
   .seg a.on{background:var(--panel);color:var(--fg);
             box-shadow:0 1px 3px rgba(0,0,0,.35)}
-  #notificationSetup{display:flex;align-items:center;gap:8px;padding:7px 14px;
-                     border-bottom:1px solid var(--line);font-size:11px;color:var(--muted)}
+  #notificationSetup{display:flex;align-items:center;gap:8px;margin-top:20px;
+                     font-size:11px;color:var(--muted)}
   #notificationSetup:empty{display:none}
   #notifications{flex:none;border:1px solid var(--line2);border-radius:8px;
                  padding:4px 9px;background:var(--panel2);color:var(--blue)}
   #notificationStatus a{color:var(--blue)}
+
+  #spaces{display:grid;grid-template-columns:1fr 1fr;gap:4px;padding:8px 14px;
+          border-bottom:1px solid var(--line);background:var(--bg0)}
+  #spaces button{min-height:44px;border:0;border-radius:10px;background:transparent;
+                 color:var(--muted);font-weight:650}
+  #spaces button.sel{background:var(--panel);color:var(--fg)}
+  #butlerbar{display:none;align-items:center;gap:10px;padding:2px 14px 10px;
+             color:var(--muted);font-size:12px}
+  #butlerbar.show{display:flex}
+  #butlerbar b{color:var(--fg)}
+  #clearButler{margin-left:auto;min-height:44px;border:1px solid rgba(237,135,150,.35);
+               border-radius:9px;padding:0 12px;background:transparent;color:var(--red)}
 
   /* ---- view tabs --------------------------------------------------------- */
   #modes{display:flex;align-items:center;gap:8px;padding:2px 14px 10px;flex:none}
@@ -484,9 +496,13 @@
     <a id="boardlink" href="/board">board</a>
   </nav>
 </header>
-<div id="notificationSetup">
-  <button id="notifications" type="button">enable notifications</button>
-  <span id="notificationStatus" role="status" aria-live="polite"></span>
+<nav id="spaces" aria-label="workspace" role="tablist">
+  <button id="spaceAgents" class="sel" role="tab" aria-selected="true">Agents</button>
+  <button id="spaceButler" role="tab" aria-selected="false">Butler</button>
+</nav>
+<div id="butlerbar">
+  <span><b>Butler</b> · Qwen via Pi</span>
+  <button id="clearButler" type="button">clear context</button>
 </div>
 
 <div id="modes">
@@ -509,6 +525,10 @@
     <div id="plist"></div>
   </div>
   <div id="ovlist"></div>
+  <div id="notificationSetup">
+    <button id="notifications" type="button">enable notifications</button>
+    <span id="notificationStatus" role="status" aria-live="polite"></span>
+  </div>
 </div>
 <pre id="out">select a pane…</pre>
 <div id="tx"><div id="txnote"></div><div id="txrows"></div></div>
@@ -785,7 +805,10 @@ async function loadPanes(){
     // A selection that outlived its pane must not keep aiming the footer at
     // a target tmux no longer has; fall through to the active pane instead.
     if(sel && !panes.some(p=>p.id===sel)){ sel = null; msg('selected pane closed'); }
-    if(!sel && panes.length) sel = (panes.find(p=>p.active)||panes[0]).id;
+    if(!sel && panes.length){
+      const candidates = space==='agents' ? panes.filter(p=>p.session!==BUTLER_SESSION) : panes;
+      if(candidates.length) sel = (candidates.find(p=>p.active)||candidates[0]).id;
+    }
     syncTarget();
   }catch(e){
     connUI(false, 'offline');
@@ -1240,7 +1263,7 @@ async function loadOverview(){
   if(!d || !Array.isArray(d.panes)) return;
   if('voice' in d) setVoice(d.voice);
   const box = $('#ovlist'); box.innerHTML = '';
-  d.panes.forEach(p=>{
+  d.panes.filter(p=>p.session!==BUTLER_SESSION).forEach(p=>{
     const el = document.createElement('div');
     el.className = 'card' + (p.id===sel ? ' cur' : '') +
                    (p.state ? ' '+p.state : '') +
@@ -1549,9 +1572,11 @@ async function pollPrompt(){
   }catch(e){ /* keep the last card; the next poll retries */ }
 }
 
-let mode = 'ov';
+const BUTLER_SESSION = 'ayeaye-butler';
+let space = 'agents', agentMode = 'ov', mode = 'ov';
 function setMode(m){
   if(m==='tx' && !session) return;
+  if(space==='agents') agentMode = m;
   mode = m;
   msg('');
   $('#mOv').classList.toggle('sel', m==='ov');
@@ -1564,6 +1589,37 @@ function setMode(m){
   else{ stopStream(); renderTxAsk(null); }
   if(m==='ov') loadOverview();
   if(m==='term') autoFit(); else releaseFit();
+}
+
+function setSpace(next){
+  space = next;
+  const butler = next==='butler';
+  $('#spaceAgents').classList.toggle('sel', !butler);
+  $('#spaceButler').classList.toggle('sel', butler);
+  $('#spaceAgents').setAttribute('aria-selected', String(!butler));
+  $('#spaceButler').setAttribute('aria-selected', String(butler));
+  $('#modes').style.display = butler ? 'none' : '';
+  $('#butlerbar').classList.toggle('show', butler);
+  if(!butler){ setMode(agentMode); return; }
+  openButler();
+}
+
+async function openButler(reset=false){
+  $('#clearButler').disabled = true;
+  msg(reset ? 'clearing Butler context…' : 'calling Butler…');
+  try{
+    const r = await fetch(reset ? '/api/butler/reset' : '/api/butler', {method:'POST'});
+    const d = await r.json();
+    if(!r.ok || d.error) return msg(d.error || 'Butler failed to start', true);
+    await loadPanes();
+    sel = d.pane;
+    syncTarget();
+    await loadSession();
+    setMode('term');
+    loadOut();
+    msg(reset ? 'Butler context cleared' : '');
+  }catch(e){ msg('Butler failed: '+e.message, true); }
+  finally{ $('#clearButler').disabled = false; }
 }
 
 // The poll refetches every 2s, and /api/pane speaks a diff protocol: this
@@ -1859,6 +1915,11 @@ $('#discard').onclick   = () => { clearDraft(); msg(''); };
 $('#mOv').onclick   = ()=> setMode('ov');
 $('#mTerm').onclick = ()=> setMode('term');
 $('#mTx').onclick   = ()=> setMode('tx');
+$('#spaceAgents').onclick = ()=> setSpace('agents');
+$('#spaceButler').onclick = ()=> setSpace('butler');
+$('#clearButler').onclick = ()=> {
+  if(confirm('Clear Butler context and start a fresh conversation?')) openButler(true);
+};
 // Poll the overview only while it is on screen; it costs a transcript tail
 // per agent pane, which is wasted work behind another view. Never mid-swipe:
 // a redraw would yank the card out from under the finger.

@@ -230,6 +230,12 @@ async fn handle(
         Route::Overview if method == Method::GET || method == Method::HEAD => {
             json_owned(StatusCode::OK, crate::overview::body(&settings).await)
         }
+        Route::Api if method == Method::POST && uri.path() == "/api/butler" => {
+            answered(crate::butler::start(&settings).await)
+        }
+        Route::Api if method == Method::POST && uri.path() == "/api/butler/reset" => {
+            answered(crate::butler::reset(&settings).await)
+        }
         Route::Send if method == Method::POST => send(&settings, body).await,
         Route::Api if method == Method::POST => push_write(&app, uri.path(), body).await,
         // GET only, no HEAD: every other read answers HEAD from its GET

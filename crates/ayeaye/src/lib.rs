@@ -16,6 +16,7 @@ pub mod agent;
 pub mod assets;
 pub mod audio;
 pub mod board;
+pub mod butler;
 pub mod cliban;
 pub mod command;
 pub mod config;
