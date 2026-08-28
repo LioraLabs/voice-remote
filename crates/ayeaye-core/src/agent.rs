@@ -394,12 +394,12 @@ mod tests {
     // assertions true. This is the security boundary of the endpoint, so the
     // test closes the world rather than sampling it.
     #[test]
-    fn the_list_is_exactly_these_two_agents() {
+    fn the_agent_list_is_closed() {
         let listed: Vec<(&str, &str)> = AGENTS
             .iter()
             .map(|agent| (agent.name(), agent.command()))
             .collect();
-        assert_eq!(listed, [("claude", "claude"), ("codex", "codex")]);
+        assert_eq!(listed, [("claude", "claude"), ("codex", "codex"),]);
     }
 
     // AYEAYE-51 — the session a project's agents live in, transcribed from

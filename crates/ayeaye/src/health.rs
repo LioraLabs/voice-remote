@@ -22,6 +22,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use ayeaye_core::health::{self, Check, Report, Verdict};
+use ayeaye_core::peer::{Peer, Transport};
 use ayeaye_core::service::{Manager, Operation, Session};
 
 use crate::probe::Captured;
@@ -58,6 +59,8 @@ pub struct Asking<'a, R: Runner> {
     pub backend: String,
     /// The models dictation has been configured to ask it for.
     pub wanted: Vec<String>,
+    /// The already validated, ordered deployment registry.
+    pub peers: &'a [Peer],
     /// How commands are run.
     pub runner: R,
 }
@@ -72,7 +75,7 @@ const SECRET_FILE: &str = "health-request";
 ///
 /// The same two `crate::process` recognises, and the list is here rather than
 /// inline so that adding a third is one edit.
-const AGENTS: &[&str] = &["claude", "codex"];
+const AGENTS: &[&str] = &["claude", "codex", "pi"];
 
 /// An address nobody would ever configure, used to prove ayeaye refuses one.
 ///
@@ -99,6 +102,9 @@ impl<R: Runner> Asking<'_, R> {
         report.record(self.service_check());
         report.record(self.tmux_check());
         report.record(self.backend_check(curl));
+        for peer in self.peers.iter().filter(|peer| !peer.is_here()) {
+            report.record(self.peer_check(peer, curl));
+        }
 
         if !curl {
             // Said once, at the top, rather than underneath every request — but
@@ -498,6 +504,70 @@ impl<R: Runner> Asking<'_, R> {
         }
     }
 
+    fn peer_check(&self, peer: &Peer, curl: bool) -> Check {
+        let name = peer.name().as_str();
+        let Transport::Http(base) = peer.transport().expect("remote peers have transports");
+        let url = format!("{}/api/panes", base.trim_end_matches('/'));
+        let (body, runner_reason) = if curl {
+            self.with_key_result(&url)
+        } else {
+            (
+                None,
+                Some("this computer has no curl, so this could not be asked".to_string()),
+            )
+        };
+        let (verdict, mismatch) = health::peer(name, body.as_deref());
+        Check {
+            name: "peer",
+            claim: format!("peer {name} answers at {url}"),
+            verdict,
+            detail: runner_reason.or(mismatch),
+            explains_itself: false,
+        }
+    }
+
+    fn with_key_result(&self, url: &str) -> (Option<String>, Option<String>) {
+        let secret = match (self.state_dir.as_deref(), self.token.as_deref()) {
+            (Some(dir), Some(token)) => SecretConfig::write(dir, token),
+            _ => {
+                return (
+                    None,
+                    Some("there is no key on this computer to try".to_string()),
+                );
+            }
+        };
+        let secret = match secret {
+            Ok(secret) => secret,
+            Err(why) => return (None, Some(why)),
+        };
+        let argv = vec![
+            "curl".to_string(),
+            "--silent".to_string(),
+            "--show-error".to_string(),
+            "--max-time".to_string(),
+            TIMEOUT.to_string(),
+            "--write-out".to_string(),
+            "\n%{http_code}".to_string(),
+            "-K".to_string(),
+            secret.path().to_string_lossy().into_owned(),
+            "--".to_string(),
+            url.to_string(),
+        ];
+        let asked = self.runner.run(&argv);
+        if asked.ok {
+            match asked.output.rsplit_once('\n') {
+                Some((body, status)) => match status.parse::<u16>() {
+                    Ok(200..=299) => (Some(body.to_string()), None),
+                    Ok(_) => (None, Some(body.trim().to_string())),
+                    Err(_) => (None, Some("curl returned no HTTP status".to_string())),
+                },
+                None => (None, Some("curl returned no HTTP status".to_string())),
+            }
+        } else {
+            (None, Some(asked.output))
+        }
+    }
+
     /// The model names the proxy answered with, or `None` if it did not answer.
     ///
     /// No key: llama-swap is not ayeaye and does not have ayeaye's secret. A
@@ -647,6 +717,7 @@ mod tests {
     use crate::probe::{Captured, Sources, capture};
     use crate::service::{Outcome, Runner};
     use ayeaye_core::health::{Outcome as StepOutcome, Verdict};
+    use ayeaye_core::peer::{HostName, Peer, Transport};
     use ayeaye_core::service::{Manager, Session};
     use std::cell::RefCell;
     use std::collections::HashMap;
@@ -743,6 +814,7 @@ mod tests {
             session: None,
             backend: "http://127.0.0.1:8080".to_string(),
             wanted: Vec::new(),
+            peers: &[],
             runner,
         }
     }
@@ -1121,6 +1193,149 @@ mod tests {
             );
         }
         assert_eq!(bare.checks.len(), expected.len(), "and nothing twice");
+    }
+
+    #[test]
+    fn configured_peers_each_get_one_ordered_authenticated_check() {
+        let captured = machine_with(&["curl", "tmux", "codex"]);
+        let peers = vec![
+            Peer::here(HostName::new("hub").unwrap()),
+            Peer::over(
+                HostName::new("gpu").unwrap(),
+                Transport::Http("http://gpu:8911/".to_string()),
+            ),
+            Peer::over(
+                HostName::new("desk").unwrap(),
+                Transport::Http("http://desk:8911".to_string()),
+            ),
+        ];
+        let root = std::env::temp_dir().join(format!("ayeaye-peers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut asked = asking(
+            &captured,
+            Answers::default()
+                .to(
+                    "http://gpu:8911/api/panes",
+                    true,
+                    "{\"host\":\"gpu\",\"panes\":[]}\n200",
+                )
+                .to(
+                    "http://desk:8911/api/panes",
+                    true,
+                    "{\"host\":\"desktop\",\"panes\":[]}\n200",
+                )
+                .to("curl", true, "200"),
+        );
+        asked.token = Some("shared".to_string());
+        asked.state_dir = Some(root.clone());
+        asked.peers = &peers;
+        let report = asked.run();
+        let checks: Vec<_> = report
+            .checks
+            .iter()
+            .filter(|check| check.name == "peer")
+            .collect();
+        assert_eq!(checks.len(), 2);
+        assert!(checks[0].claim.contains("gpu"), "{}", checks[0].claim);
+        assert_eq!(checks[0].verdict, Verdict::Passed);
+        assert!(checks[1].claim.contains("desk"), "{}", checks[1].claim);
+        assert_eq!(checks[1].verdict, Verdict::Failed);
+        assert_eq!(
+            checks[1].detail.as_deref(),
+            Some("configured as desk, but answered as desktop")
+        );
+        let peer_requests: Vec<_> = asked
+            .runner
+            .ran
+            .borrow()
+            .iter()
+            .filter(|argv| argv.last().is_some_and(|url| url.ends_with("/api/panes")))
+            .cloned()
+            .collect();
+        assert_eq!(peer_requests.len(), 2);
+        assert!(
+            peer_requests
+                .iter()
+                .all(|argv| argv.iter().any(|word| word == "-K"))
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_unreachable_peer_fails_with_the_runner_reason() {
+        let captured = machine_with(&["curl"]);
+        let peers = vec![
+            Peer::here(HostName::new("hub").unwrap()),
+            Peer::over(
+                HostName::new("gpu").unwrap(),
+                Transport::Http("http://gpu:8911".to_string()),
+            ),
+        ];
+        let root = std::env::temp_dir().join(format!("ayeaye-peer-down-{}", std::process::id()));
+        let mut asked = asking(
+            &captured,
+            Answers::default()
+                .to("http://gpu:8911/api/panes", false, "connection refused")
+                .to("curl", true, "200"),
+        );
+        asked.token = Some("shared".to_string());
+        asked.state_dir = Some(root.clone());
+        asked.peers = &peers;
+        let report = asked.run();
+        let check = report
+            .checks
+            .iter()
+            .find(|check| check.name == "peer")
+            .unwrap();
+        assert_eq!(check.verdict, Verdict::Failed);
+        assert_eq!(check.detail.as_deref(), Some("connection refused"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_peer_refusal_keeps_the_response_reason() {
+        let captured = machine_with(&["curl"]);
+        let peers = vec![
+            Peer::here(HostName::new("hub").unwrap()),
+            Peer::over(
+                HostName::new("gpu").unwrap(),
+                Transport::Http("http://gpu:8911".to_string()),
+            ),
+        ];
+        let root = std::env::temp_dir().join(format!("ayeaye-peer-refused-{}", std::process::id()));
+        let mut asked = asking(
+            &captured,
+            Answers::default()
+                .to("denied=permission", true, "permission denied\n403")
+                .to(
+                    "http://gpu:8911/api/panes",
+                    true,
+                    "{\"error\":\"shared token refused\"}\n401",
+                )
+                .to("curl", true, "200"),
+        );
+        asked.token = Some("wrong".to_string());
+        asked.state_dir = Some(root.clone());
+        asked.peers = &peers;
+        let check = asked
+            .run()
+            .checks
+            .into_iter()
+            .find(|check| check.name == "peer")
+            .unwrap();
+        assert_eq!(
+            check.detail.as_deref(),
+            Some(r#"{"error":"shared token refused"}"#)
+        );
+        assert_eq!(
+            asked.with_key_result("http://gpu:8911/api/panes?denied=permission"),
+            (None, Some("permission denied".to_string()))
+        );
+        assert!(asked.runner.ran.borrow().iter().any(|argv| {
+            argv.windows(2)
+                .any(|arguments| arguments == ["--write-out", "\n%{http_code}"])
+        }));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     // AYEAYE-62 — a mesh network and a ticket board are detected and verified and

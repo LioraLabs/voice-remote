@@ -61,6 +61,8 @@ pub enum Step {
     /// already exists is kept, so a bookmark already on somebody's phone still
     /// works.
     MintKey,
+    /// Write the hub's shared key on a satellite.
+    WriteSharedKey,
     /// Write the settings file setup owns, merging rather than replacing.
     WriteSettings,
     /// Ask the backend what it serves, and choose which of those models
@@ -77,7 +79,11 @@ impl Step {
     pub fn consequence(&self) -> Option<Consequence> {
         match self {
             Step::EnableService => Some(Consequence::RunsAtLogin),
-            Step::MintKey | Step::WriteSettings | Step::ChooseModels | Step::InstallService => None,
+            Step::MintKey
+            | Step::WriteSharedKey
+            | Step::WriteSettings
+            | Step::ChooseModels
+            | Step::InstallService => None,
         }
     }
 
@@ -85,6 +91,7 @@ impl Step {
     pub fn describe(&self) -> String {
         match self {
             Step::MintKey => "generate the key that locks the page".to_string(),
+            Step::WriteSharedKey => "write the hub's shared key".to_string(),
             Step::WriteSettings => "write the settings file".to_string(),
             Step::ChooseModels => {
                 "choose which of the backend's models transcribes, and which cleans up".to_string()
@@ -182,6 +189,8 @@ pub struct Choices {
     pub service: bool,
     /// Whether to choose models.
     pub models: bool,
+    /// This machine's place in the installation.
+    pub role: Role,
 }
 
 impl Default for Choices {
@@ -190,8 +199,22 @@ impl Default for Choices {
             consent: Consent::default(),
             service: true,
             models: true,
+            role: Role::Hub,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Role {
+    Hub,
+    Satellite(Satellite),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Satellite {
+    pub name: String,
+    pub bind: String,
+    pub token: String,
 }
 
 /// What setup will do, and what it will not do without being asked again.
@@ -203,6 +226,8 @@ pub struct Plan {
     /// not a failure: they are printed with the command that would take each of
     /// them, so declining is never a dead end.
     pub declined: Vec<Step>,
+    /// Satellite settings to write; absent for a hub.
+    pub satellite: Option<Satellite>,
 }
 
 impl Plan {
@@ -228,18 +253,23 @@ impl Plan {
 pub fn plan(_machine: &Machine, has_manager: bool, existing: &Existing, choices: &Choices) -> Plan {
     let mut plan = Plan::default();
 
-    if !existing.key {
-        plan.steps.push(Step::MintKey);
+    match &choices.role {
+        Role::Hub if !existing.key => plan.steps.push(Step::MintKey),
+        Role::Satellite(satellite) => {
+            plan.steps.push(Step::WriteSharedKey);
+            plan.satellite = Some(satellite.clone());
+        }
+        Role::Hub => {}
     }
     plan.steps.push(Step::WriteSettings);
 
     // Not gated. Choosing is itself a question, asked of a person at a
     // terminal; a yes/no in front of it would be the same question twice.
-    if choices.models {
+    if matches!(choices.role, Role::Hub) && choices.models {
         plan.steps.push(Step::ChooseModels);
     }
 
-    if has_manager && choices.service {
+    if has_manager && choices.service && matches!(choices.role, Role::Hub) {
         plan.steps.push(Step::InstallService);
         gate(&mut plan, Step::EnableService, &choices.consent);
     }
@@ -261,7 +291,7 @@ fn gate(plan: &mut Plan, step: Step, consent: &Consent) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Choices, Consent, Consequence, Existing, Step, plan};
+    use super::{Choices, Consent, Consequence, Existing, Role, Satellite, Step, plan};
     use crate::machine::{Machine, Probes};
 
     /// The captured probe output, reaching this crate the only way it may.
@@ -439,10 +469,39 @@ mod tests {
                 consent: Consent::all(),
                 service: false,
                 models: false,
+                role: Role::Hub,
             },
         );
         assert_eq!(made.steps, vec![Step::MintKey, Step::WriteSettings]);
         assert!(made.declined.is_empty(), "not declined — never asked for");
+    }
+
+    #[test]
+    fn a_satellite_only_writes_its_connection_settings() {
+        let made = plan(
+            &ordinary(),
+            true,
+            &Existing::default(),
+            &Choices {
+                consent: Consent::all(),
+                role: Role::Satellite(Satellite {
+                    name: "desk".into(),
+                    bind: "10.0.0.2".into(),
+                    token: "shared".into(),
+                }),
+                ..Choices::default()
+            },
+        );
+        assert_eq!(made.steps, vec![Step::WriteSharedKey, Step::WriteSettings]);
+        assert!(made.declined.is_empty());
+        assert_eq!(
+            made.satellite,
+            Some(Satellite {
+                name: "desk".into(),
+                bind: "10.0.0.2".into(),
+                token: "shared".into(),
+            })
+        );
     }
 
     // AYEAYE-62, narrowed by AYEAYE-101 — there is one consent left, and

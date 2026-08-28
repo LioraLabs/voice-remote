@@ -132,5 +132,5 @@ justification = "one common word, three meanings: a board section, a session gro
 # --- the one copied run ----------------------------------------------------
 
 [[waiver]]
-key = "duplicate-code/924e86fd77d73a37/ayeaye+ayeaye-core"
-justification = "both matches enumerate the full Route surface for different verdicts — the token gate in the core, the method-fallback 404 in the shell; a new variant already forces both through exhaustiveness, so the copy is compiler-supervised"
+key = "duplicate-code/1c00a8faf812c904/ayeaye+ayeaye-core"
+justification = "the core gate and shell method dispatch are distinct exhaustive decisions; compiler exhaustiveness is required so a gated route cannot silently fall through to 404"

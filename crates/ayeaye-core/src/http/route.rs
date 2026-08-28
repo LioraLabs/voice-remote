@@ -52,6 +52,8 @@ pub enum Route {
     FilesPreview,
     /// One pane's transcript, as server-sent events: backlog, then live rows.
     Stream,
+    /// The panel overview, as a snapshot followed by changed snapshots.
+    Events,
     /// A file compiled into the binary.
     Asset(Asset),
     /// Anything under `/api/`. Gated, whether or not it exists.
@@ -135,6 +137,10 @@ const FILES_PREVIEW: &str = "/api/files/preview";
 /// covers it.
 const STREAM: &str = "/api/stream";
 
+/// The overview event stream. Like [`STREAM`], this needs its own route
+/// because it answers with a body that never ends.
+pub const EVENTS: &str = "/api/events";
+
 const fn asset(file: &'static str, content_type: &'static str) -> Asset {
     Asset { file, content_type }
 }
@@ -212,6 +218,7 @@ pub fn resolve(path: &str, has_token_query: bool) -> Route {
             FILES_RESOLVE => Route::FilesResolve,
             FILES_PREVIEW => Route::FilesPreview,
             STREAM => Route::Stream,
+            EVENTS => Route::Events,
             _ => Route::Api,
         };
     }
@@ -257,7 +264,8 @@ pub fn gate(method: &str, route: Route) -> Gate {
         | Route::Overview
         | Route::FilesResolve
         | Route::FilesPreview
-        | Route::Stream => Gate::Token,
+        | Route::Stream
+        | Route::Events => Gate::Token,
         // The pages carry no data and no secrets, and the login handshake
         // presents its own token in the query. `NotFound` is open on purpose:
         // a 401 on an unknown path would tell an unauthenticated caller which
@@ -570,6 +578,24 @@ mod tests {
         assert_eq!(resolve("/api/streams", false), Route::Api);
         assert_eq!(resolve("/api/message", false), Route::Api);
         assert_eq!(gate("GET", resolve("/api/message", false)), Gate::Token);
+    }
+
+    // AYEAYE-103 — the overview stream is named rather than left under the
+    // catch-all because its body does not end, and it is private for the same
+    // reason the polling overview is private.
+    #[test]
+    fn the_overview_event_stream_is_a_route_and_is_gated_like_the_rest_of_the_api() {
+        assert_eq!(resolve("/api/events", false), Route::Events);
+        assert_eq!(resolve("/api/events", true), Route::Events);
+        for method in ["GET", "HEAD", "POST", "PUT", "DELETE"] {
+            assert_eq!(
+                gate(method, Route::Events),
+                Gate::Token,
+                "{method} /api/events must need a token"
+            );
+        }
+        assert_eq!(resolve("/api/events/extra", false), Route::Api);
+        assert_eq!(resolve("/api/eventss", false), Route::Api);
     }
 
     // AYEAYE-42 — the daemon's `do_POST` gates every POST before it looks at

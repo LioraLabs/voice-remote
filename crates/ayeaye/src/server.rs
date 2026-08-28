@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{FromRef, State};
-use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::Response;
 
 use ayeaye_core::dictation;
@@ -20,7 +20,7 @@ use ayeaye_core::http::route::{Asset, Gate, Route};
 use ayeaye_core::http::{auth, login, origin, route};
 use ayeaye_core::json;
 use ayeaye_core::pane;
-use ayeaye_core::peer::PaneId;
+use ayeaye_core::peer::{PaneId, Transport};
 use ayeaye_core::prompt;
 use ayeaye_core::risk::{self, Verdict};
 use ayeaye_core::tmux::Pane;
@@ -67,9 +67,13 @@ use crate::session;
 /// for every endpoint the rest of this milestone adds, and the one that was
 /// forgotten would be the hole.
 pub fn router(settings: Arc<Settings>) -> Router {
+    router_with_hub(settings, Arc::new(crate::hub::Hub::new()))
+}
+
+fn router_with_hub(settings: Arc<Settings>, hub: Arc<crate::hub::Hub>) -> Router {
     Router::new()
         .fallback(handle)
-        .with_state(App::over(settings))
+        .with_state(App::running(settings, hub))
 }
 
 /// Everything the handler needs: what the server was told to be, and the
@@ -81,6 +85,7 @@ pub fn router(settings: Arc<Settings>) -> Router {
 #[derive(Clone)]
 pub struct App {
     settings: Arc<Settings>,
+    hub: Arc<crate::hub::Hub>,
     projects: Arc<projects::Picker>,
     push: Option<Arc<Mutex<crate::push::Store>>>,
 }
@@ -90,9 +95,17 @@ impl App {
         let push = settings.push.clone();
         App {
             settings,
+            hub: Arc::new(crate::hub::Hub::new()),
             projects: Arc::new(projects::Picker::new(projects::Settings::from_env())),
             push,
         }
+    }
+
+    fn running(settings: Arc<Settings>, hub: Arc<crate::hub::Hub>) -> App {
+        let mut app = App::over(Arc::clone(&settings));
+        app.hub = hub;
+        app.hub.start(settings);
+        app
     }
 }
 
@@ -120,6 +133,14 @@ pub async fn serve(
     listener: tokio::net::TcpListener,
     settings: Arc<Settings>,
 ) -> std::io::Result<()> {
+    serve_with_hub(listener, settings, Arc::new(crate::hub::Hub::new())).await
+}
+
+pub async fn serve_with_hub(
+    listener: tokio::net::TcpListener,
+    settings: Arc<Settings>,
+    hub: Arc<crate::hub::Hub>,
+) -> std::io::Result<()> {
     // Started here rather than in `main`, so a server driven by an integration
     // test has the sweeper a real one has. A lease that only expired in
     // production would be a lease nothing ever proved expires.
@@ -127,7 +148,7 @@ pub async fn serve(
     // No model sweeper any more. Letting go of an idle model is llama-swap's
     // decision now, and it is better placed to make it: it can see every model
     // on the machine, including the ones ayeaye is not asking for.
-    axum::serve(listener, router(settings)).await
+    axum::serve(listener, router_with_hub(settings, hub)).await
 }
 
 async fn handle(
@@ -180,6 +201,89 @@ async fn handle(
         }
     }
 
+    // Route pane operations only after the public gates have accepted them.
+    // The spoke receives the request exactly as the browser sent it, including
+    // the qualified id: it owns that id and is the only layer allowed to
+    // validate membership or turn it into a tmux target.
+    let mut body = body;
+    if route == Route::Api && method == Method::GET && uri.path() == "/api/projects" {
+        if let Some(host) = query.host.as_deref() {
+            let Some(peer) = settings.peers.get(host) else {
+                return json(StatusCode::BAD_REQUEST, r#"{"error":"unknown host"}"#);
+            };
+            if let Some(Transport::Http(base)) = peer.transport() {
+                return forward(&settings, base, &method, &uri, &[]).await;
+            }
+        }
+    }
+    let query_pane = match (route, &method) {
+        (Route::Pane, &Method::GET | &Method::HEAD) => query.id.as_deref(),
+        (Route::Prompt, &Method::GET | &Method::HEAD) | (Route::Stream, &Method::GET) => {
+            query.pane.as_deref()
+        }
+        (Route::Api, &Method::GET) if matches!(uri.path(), "/api/session" | "/api/message") => {
+            query.pane.as_deref()
+        }
+        (Route::FilesPreview, &Method::GET | &Method::HEAD) => query.pane.as_deref(),
+        _ => None,
+    };
+    if let Some(qualified) = query_pane
+        && let Some(base) = remote(&settings, qualified)
+    {
+        if route == Route::Stream {
+            return forward_stream(&settings, base, &method, &uri).await;
+        }
+        return forward(&settings, base, &method, &uri, &[]).await;
+    }
+    if matches!(
+        route,
+        Route::Resize
+            | Route::Answer
+            | Route::Send
+            | Route::Spawn
+            | Route::Kill
+            | Route::FilesResolve
+    ) && method == Method::POST
+    {
+        let limit = if route == Route::Resize {
+            MAX_RESIZE_BODY
+        } else {
+            MAX_BODY
+        };
+        let bytes = match axum::body::to_bytes(body, limit).await {
+            Ok(bytes) => bytes,
+            Err(_) if route == Route::Resize => {
+                return refused(StatusCode::BAD_REQUEST, "bad json");
+            }
+            Err(_) => return refused(StatusCode::BAD_REQUEST, "bad body"),
+        };
+        let parsed = json::parse(core::str::from_utf8(&bytes).unwrap_or(""));
+        if route == Route::FilesResolve && parsed.is_err() {
+            return refused(StatusCode::BAD_REQUEST, "bad json");
+        }
+        let qualified = parsed.ok().and_then(|value| {
+            value
+                .get(if route == Route::Spawn {
+                    "host"
+                } else {
+                    "pane"
+                })
+                .and_then(json::Value::text)
+                .map(str::to_owned)
+        });
+        let destination = qualified.as_deref().and_then(|name| {
+            if route == Route::Spawn {
+                remote_host(&settings, name)
+            } else {
+                remote(&settings, name)
+            }
+        });
+        if let Some(base) = destination {
+            return forward(&settings, base, &method, &uri, &bytes).await;
+        }
+        body = Body::from(bytes);
+    }
+
     match route {
         // The handshake is a GET. The daemon has no `do_POST` route for
         // /login, so a POST there falls through to 404 — answering one with a
@@ -188,7 +292,9 @@ async fn handle(
         Route::Asset(asset) if method == Method::GET || method == Method::HEAD => {
             serve_asset(asset)
         }
-        Route::Panes if method == Method::GET || method == Method::HEAD => panes(&settings).await,
+        Route::Panes if method == Method::GET || method == Method::HEAD => {
+            panes(&settings, &app.hub).await
+        }
         Route::Pane if method == Method::GET || method == Method::HEAD => {
             terminal(&settings, &query).await
         }
@@ -228,8 +334,18 @@ async fn handle(
         Route::Voice if method == Method::GET || method == Method::HEAD => {
             json_body(settings.voice.probe().await.body())
         }
-        Route::Overview if method == Method::GET || method == Method::HEAD => {
-            json_owned(StatusCode::OK, crate::overview::body(&settings).await)
+        Route::Overview if method == Method::GET || method == Method::HEAD => json_owned(
+            StatusCode::OK,
+            crate::overview::body(&settings, &app.hub).await,
+        ),
+        // Like the transcript stream, this is GET only: a HEAD on a body that
+        // never ends would promise a lengthless response that cannot finish.
+        Route::Events if method == Method::GET => events(settings, Arc::clone(&app.hub)),
+        Route::Api if method == Method::POST && uri.path() == "/api/butler" => {
+            answered(crate::butler::start(&settings).await)
+        }
+        Route::Api if method == Method::POST && uri.path() == "/api/butler/reset" => {
+            answered(crate::butler::reset(&settings).await)
         }
         Route::Send if method == Method::POST => send(&settings, body).await,
         Route::Api if method == Method::POST => push_write(&app, uri.path(), body).await,
@@ -289,10 +405,89 @@ async fn handle(
         | Route::FilesResolve
         | Route::FilesPreview
         | Route::Stream
+        | Route::Events
         | Route::Api
         | Route::NotFound
         | Route::Login
         | Route::Asset(_) => json(StatusCode::NOT_FOUND, r#"{"error":"not found"}"#),
+    }
+}
+
+/// The HTTP transport for a qualified id, if it names another machine.
+fn remote<'a>(settings: &'a Settings, qualified: &str) -> Option<&'a str> {
+    let (peer, _) = settings.peers.route(qualified).ok()?;
+    match peer.transport() {
+        None => None,
+        Some(Transport::Http(url)) => Some(url),
+    }
+}
+
+fn remote_host<'a>(settings: &'a Settings, host: &str) -> Option<&'a str> {
+    match settings.peers.get(host)?.transport() {
+        Some(Transport::Http(url)) => Some(url),
+        None => None,
+    }
+}
+
+async fn forward(
+    settings: &Settings,
+    base: &str,
+    method: &Method,
+    uri: &Uri,
+    body: &[u8],
+) -> Response {
+    let path = uri
+        .path_and_query()
+        .map(|value| value.as_str())
+        .unwrap_or_else(|| uri.path());
+    match crate::peers::forward(base, &settings.token, method.as_str(), path, body).await {
+        Ok(answer) => {
+            let mut response = Response::builder()
+                .status(StatusCode::from_u16(answer.status).unwrap_or(StatusCode::BAD_GATEWAY))
+                .header(
+                    header::CONTENT_TYPE,
+                    answer
+                        .content_type
+                        .unwrap_or_else(|| HeaderValue::from_static("application/json")),
+                )
+                .header(header::CACHE_CONTROL, "no-store");
+            if let Some(value) = answer.content_disposition {
+                response = response.header(header::CONTENT_DISPOSITION, value);
+            }
+            if let Some(value) = answer.x_content_type_options {
+                response = response.header(header::X_CONTENT_TYPE_OPTIONS, value);
+            }
+            if let Some(value) = answer.content_security_policy {
+                response = response.header(header::CONTENT_SECURITY_POLICY, value);
+            }
+            response
+                .body(Body::from(answer.body))
+                .expect("peer response headers were parsed by http")
+        }
+        Err(why) => refused(StatusCode::BAD_GATEWAY, &format!("peer unreachable: {why}")),
+    }
+}
+
+async fn forward_stream(settings: &Settings, base: &str, method: &Method, uri: &Uri) -> Response {
+    let path = uri
+        .path_and_query()
+        .map(|value| value.as_str())
+        .unwrap_or_else(|| uri.path());
+    match crate::peers::stream(base, &settings.token, method.as_str(), path).await {
+        Ok(answer) => {
+            let mut response = Response::builder()
+                .status(StatusCode::from_u16(answer.status).unwrap_or(StatusCode::BAD_GATEWAY));
+            if let Some(value) = answer.content_type {
+                response = response.header(header::CONTENT_TYPE, value);
+            }
+            if let Some(value) = answer.accel_buffering {
+                response = response.header("x-accel-buffering", value);
+            }
+            response
+                .body(Body::from_stream(answer.body))
+                .expect("peer response headers were parsed by http")
+        }
+        Err(why) => refused(StatusCode::BAD_GATEWAY, &format!("peer unreachable: {why}")),
     }
 }
 
@@ -424,7 +619,7 @@ fn log_in(settings: &Settings, query: &Query) -> Response {
 /// serving, and belongs to the ticket that retires that daemon. The field is
 /// here now because the alternative — adding it later — means every endpoint
 /// written in between decides for itself what a failure looks like.
-async fn panes(settings: &Settings) -> Response {
+async fn panes(settings: &Settings, hub: &crate::hub::Hub) -> Response {
     let here = settings.peers.here().name();
     let body = match settings.tmux.panes(here).await {
         Ok(panes) => ayeaye_core::tmux::panes_body(here, &panes, None),
@@ -438,6 +633,7 @@ async fn panes(settings: &Settings) -> Response {
             ayeaye_core::tmux::panes_body(here, &[], Some(&trouble.to_string()))
         }
     };
+    let body = ayeaye_core::overview::panes(&body, &hub.hosts());
     build(
         StatusCode::OK,
         "application/json",
@@ -713,6 +909,18 @@ async fn stream(settings: &Settings, query: &Query) -> Response {
 /// is unknown by construction, which is what keeps hyper from ever writing
 /// one: the stream ends when the connection does.
 fn streaming(frames: crate::transcript::Frames) -> Response {
+    event_stream(frames)
+}
+
+/// The overview as server-sent snapshots, with the same transport properties
+/// as a transcript stream.
+fn events(settings: Arc<Settings>, hub: Arc<crate::hub::Hub>) -> Response {
+    event_stream(crate::overview::frames(settings, hub))
+}
+
+fn event_stream(
+    frames: impl futures_core::Stream<Item = Result<String, std::convert::Infallible>> + Send + 'static,
+) -> Response {
     build(
         StatusCode::OK,
         "text/event-stream",
@@ -1023,6 +1231,31 @@ pub async fn pane_vocabulary(settings: &Settings, qualified: &str) -> String {
     if qualified.trim().is_empty() {
         return String::new();
     }
+    if let Some(base) = remote(settings, qualified) {
+        let query = format!(
+            "/api/pane?{}",
+            form_urlencoded::Serializer::new(String::new())
+                .append_pair("id", qualified)
+                .finish()
+        );
+        let Ok(answer) = crate::peers::forward(base, &settings.token, "GET", &query, &[]).await
+        else {
+            return String::new();
+        };
+        if answer.status != StatusCode::OK.as_u16() {
+            return String::new();
+        }
+        let captured = core::str::from_utf8(&answer.body)
+            .ok()
+            .and_then(|body| json::parse(body).ok())
+            .and_then(|body| {
+                body.get("text")
+                    .and_then(json::Value::text)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default();
+        return vocab::on_screen(&captured);
+    }
     let Some(id) = local_pane(settings, qualified).await else {
         return String::new();
     };
@@ -1285,6 +1518,8 @@ struct Query {
     pane: Option<String>,
     /// The picker's search term.
     q: Option<String>,
+    /// The machine whose project picker or spawn endpoint is wanted.
+    host: Option<String>,
     /// The container the clip is in, as the recorder named it.
     ext: Option<String>,
     /// The tracked path a preview is about.
@@ -1305,6 +1540,7 @@ impl Query {
             sh: None,
             pane: None,
             q: None,
+            host: None,
             ext: None,
             path: None,
             line: None,
@@ -1325,6 +1561,7 @@ impl Query {
                 "sh" if query.sh.is_none() => query.sh = Some(value.into_owned()),
                 "pane" if query.pane.is_none() => query.pane = Some(value.into_owned()),
                 "q" if query.q.is_none() => query.q = Some(value.into_owned()),
+                "host" if query.host.is_none() => query.host = Some(value.into_owned()),
                 "ext" if query.ext.is_none() => query.ext = Some(value.into_owned()),
                 "path" if query.path.is_none() => query.path = Some(value.into_owned()),
                 "line" if query.line.is_none() => query.line = Some(value.into_owned()),
@@ -1337,9 +1574,760 @@ impl Query {
 
 #[cfg(test)]
 mod tests {
-    use super::streaming;
-    use axum::http::header;
+    use super::{App, event_stream, handle, streaming};
+    use axum::body::Body;
+    use axum::extract::State;
+    use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+    use std::process::Command;
+    use std::sync::Arc;
     use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn peer_settings(base: &str) -> Arc<crate::config::Settings> {
+        Arc::new(
+            crate::config::Settings::resolve(
+                &[],
+                |name| match name {
+                    "NAME" => Some("hub".into()),
+                    "PEERS" => Some(format!("spoke={base}")),
+                    _ => None,
+                },
+                "shared-secret".into(),
+                None,
+                crate::cliban::Cliban::new("/nonexistent/cliban".into()),
+                Arc::new(crate::dictate::Voice::new(
+                    ayeaye_core::model::settings::ModelSettings::resolve(|_| None, "")
+                        .expect("defaults resolve"),
+                    ayeaye_core::cleanup::Policy::default(),
+                    "nonexistent-converter".into(),
+                    crate::swap::Swap::at("127.0.0.1:1").expect("valid unused address"),
+                )),
+                ayeaye_core::notify::wanted(ayeaye_core::notify::DEFAULT_STATES),
+            )
+            .expect("test settings resolve"),
+        )
+    }
+
+    fn authenticated_headers() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8911"));
+        headers.insert(
+            ayeaye_core::http::auth::TOKEN_HEADER,
+            HeaderValue::from_static("shared-secret"),
+        );
+        headers
+    }
+
+    async fn authenticated_body(app: App, path: &str) -> String {
+        let response = handle(
+            State(app),
+            Method::GET,
+            path.parse().expect("a public API path"),
+            authenticated_headers(),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        String::from_utf8(
+            axum::body::to_bytes(response.into_body(), 32 * 1024)
+                .await
+                .expect("an API body")
+                .to_vec(),
+        )
+        .expect("JSON is text")
+    }
+
+    #[test]
+    fn overview_host_grouping_uses_ascii_identity() {
+        let source = include_str!("../../../share/app.html");
+        let start = source
+            .find("function sameHost")
+            .expect("the app has one host identity helper");
+        let end = source[start..].find("\n}").expect("the helper ends") + 2;
+        let helper = &source[start..start + end];
+        let harness = format!(
+            r#"{helper}
+if (!sameHost('SPOKE', 'spoke') || sameHost('Å', 'å')) throw new Error('ASCII fold');
+const groups = ['Å', 'å', 'SPOKE'].map(host =>
+  ['Å/%1', 'å/%2', 'spoke/%3'].filter(pane => sameHost(pane.split('/', 1)[0], host)));
+if (JSON.stringify(groups) !== JSON.stringify([['Å/%1'], ['å/%2'], ['spoke/%3']])) throw new Error('misattributed pane');"#
+        );
+        let status = Command::new("node")
+            .args(["-e", &harness])
+            .status()
+            .expect("Node runs the shipped overview host grouping");
+        assert!(status.success());
+    }
+
+    #[test]
+    fn browser_host_picker_and_remote_spawn_follow_shipped_state_transitions() {
+        let source = include_str!("../../../share/app.html");
+        let function = |start, end| {
+            let start = source.find(start).expect("shipped function starts");
+            let end = source[start..].find(end).expect("shipped function ends");
+            &source[start..start + end]
+        };
+        let same_host = function("function sameHost", "\n\nasync function loadOverview");
+        let overview = function("async function loadOverview", "\n\n// ---- swipe-to-kill");
+        let projects = function("async function loadProjects", "\n\nasync function spawn");
+        let spawn = function("async function spawn", "\n\nfunction togglePicker");
+        let harness = format!(
+            r#"let overviewHost='', overviewHosts=[], pqSeq=0, agent='codex', sel=null;
+let panes=[], buttons=[];
+const elements={{
+  phost: {{value:'', replaceChildren(...children){{this.children=children; this.value=children[0]?.value||'';}}}},
+  ovstatus: {{textContent:''}}, ovlist: {{innerHTML:'', appendChild(){{}}}},
+  pq: {{value:'aye'}}, plist: {{innerHTML:'', appendChild(button){{buttons.push(button);}}}}
+}};
+const $ = id => elements[id.slice(1)];
+const document = {{createElement: tag => ({{tag, value:'', textContent:'', className:'',
+  dataset:{{}}, style:{{}}, classList:{{add(){{}},toggle(){{}}}}, setAttribute(){{}},
+  appendChild(){{}}, querySelector(){{return {{textContent:''}};}} }})}};
+let calls=[];
+const replies=[];
+const fetch = async (url, options) => {{ calls.push([url, options]); return {{status:200, json:async()=>replies.shift()}}; }};
+const esc=x=>x, msg=()=>{{}}, togglePicker=()=>{{}}, syncTarget=()=>calls.push(['target']),
+  loadOut=()=>calls.push(['out']), loadSession=async()=>calls.push(['session']),
+  setMode=mode=>calls.push(['mode',mode]);
+{same_host}
+{overview}
+{projects}
+{spawn}
+(async()=>{{
+  replies.push({{host:'hub', hosts:[{{host:'hub'}},{{host:'spoke'}}], panes:[]}});
+  await loadOverview();
+  if(elements.phost.value !== 'hub') throw new Error('picker did not default local');
+  elements.phost.value='spoke';
+  replies.push({{projects:[{{dir:'/work', session:'work', short:'work', exists:false}}]}});
+  await loadProjects();
+  if(calls.at(-1)[0] !== '/api/projects?q=aye&host=spoke') throw new Error('project request not scoped');
+  elements.phost.value='hub';
+  replies.push({{pane:'spoke/%9', session:'work', created:'session'}});
+  loadPanes=async()=>{{ await new Promise(resolve=>setTimeout(resolve, 5)); sel=null; }};
+  await buttons[0].onclick();
+  const request=JSON.parse(calls.find(call=>call[0]==='/api/spawn')[1].body);
+  if(request.host !== 'spoke' || sel !== 'spoke/%9') throw new Error('project escaped its result host');
+  if(!calls.some(call=>call[0]==='session') || !calls.some(call=>call[0]==='mode' && call[1]==='term'))
+    throw new Error('spawn did not open session');
+}})().catch(error=>{{console.error(error); process.exitCode=1;}});"#
+        );
+        let status = Command::new("node")
+            .args(["-e", &harness])
+            .status()
+            .expect("Node runs the shipped browser state transitions");
+        assert!(status.success());
+    }
+
+    #[tokio::test]
+    async fn unknown_project_host_is_refused() {
+        let response = handle(
+            State(App::over(peer_settings("http://127.0.0.1:1/"))),
+            Method::GET,
+            "/api/projects?host=missing".parse().unwrap(),
+            authenticated_headers(),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap(),
+            r#"{"error":"unknown host"}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn a_spoke_event_snapshot_reaches_both_public_overviews_and_recovers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake spoke");
+        let address = listener.local_addr().expect("fake spoke address");
+        let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+        let (drop_tx, drop_rx) = tokio::sync::oneshot::channel();
+        let (second_tx, second_rx) = tokio::sync::oneshot::channel();
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+        let spoke = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("hub subscribes");
+            let mut request = [0; 1024];
+            let read = stream.read(&mut request).await.expect("read subscription");
+            let received = String::from_utf8_lossy(&request[..read]);
+            assert!(received.starts_with("GET /api/events HTTP/1.1\r\n"));
+            assert!(received.contains("\r\nX-Voice-Token: shared-secret\r\n"));
+            let first = "event: snapshot\ndata: {\"host\":\"spoke\",\"panes\":[{\"id\":\"spoke/%1\",\"session\":\"work\"}]}\n\n";
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:X}\r\n{first}\r\n",
+                        first.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .expect("send first snapshot");
+            first_tx.send(()).expect("hub is waiting");
+            drop_rx.await.expect("drop first stream");
+            stream
+                .write_all(b"0\r\n\r\n")
+                .await
+                .expect("end first stream");
+            drop(stream);
+
+            let (mut stream, _) = listener.accept().await.expect("hub reconnects");
+            let read = stream.read(&mut request).await.expect("read subscription");
+            let received = String::from_utf8_lossy(&request[..read]);
+            assert!(received.starts_with("GET /api/events HTTP/1.1\r\n"));
+            let second = "event: snapshot\ndata: {\"host\":\"spoke\",\"panes\":[{\"id\":\"spoke/%2\",\"session\":\"work\"}]}\n\n";
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:X}\r\n{second}\r\n",
+                        second.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .expect("send recovered snapshot");
+            second_tx.send(()).expect("hub is waiting");
+            finish_rx.await.expect("finish recovered stream");
+        });
+        let mut settings = peer_settings(&format!("http://{address}/"));
+        Arc::make_mut(&mut settings).tmux =
+            crate::tmux::Tmux::spelled(&["false"], Duration::from_secs(1));
+        let app = App::over(Arc::clone(&settings));
+        app.hub.start(settings);
+        first_rx.await.expect("spoke receives subscription");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while app.hub.hosts()[0].panes.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("hub receives first snapshot");
+
+        for path in ["/api/overview", "/api/panes"] {
+            let body = authenticated_body(app.clone(), path).await;
+            assert!(
+                body.contains(r#""id":"spoke/%1","session":"work""#),
+                "{path}: {body}"
+            );
+        }
+
+        drop_tx.send(()).expect("spoke keeps first stream");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !app.hub.hosts()[0].panes.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("ended stream removes stale cards");
+        for path in ["/api/overview", "/api/panes"] {
+            let body = authenticated_body(app.clone(), path).await;
+            assert!(!body.contains("spoke/%1"), "{path}: {body}");
+            assert!(body.contains("peer event stream ended"), "{path}: {body}");
+        }
+
+        second_rx.await.expect("spoke receives reconnection");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !app.hub.hosts()[0]
+                .panes
+                .iter()
+                .any(|pane| pane.contains("spoke/%2"))
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("hub receives recovered snapshot");
+        for path in ["/api/overview", "/api/panes"] {
+            let body = authenticated_body(app.clone(), path).await;
+            assert!(
+                body.contains(r#""id":"spoke/%2","session":"work""#),
+                "{path}: {body}"
+            );
+        }
+        finish_tx.send(()).expect("spoke keeps recovered stream");
+        spoke.await.expect("fake spoke finishes");
+    }
+
+    #[tokio::test]
+    async fn remote_pane_vocabulary_is_read_as_text_without_sending_audio() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let spoke = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            let read = stream.read(&mut request).await.unwrap();
+            let request = String::from_utf8_lossy(&request[..read]);
+            assert!(
+                request.starts_with("GET /api/pane?id=spoke%2F%257 HTTP/1.1\r\n"),
+                "{request}"
+            );
+            assert!(request.contains("\r\nX-Voice-Token: shared-secret\r\n"));
+            assert!(request.ends_with("\r\n\r\n"), "the spoke receives no body");
+            let body =
+                r#"{"text":"old_name\nrun parse_config.py newestThing","cols":80,"rows":24}"#;
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+        let settings = peer_settings(&format!("http://{address}/"));
+
+        assert_eq!(
+            super::pane_vocabulary(&settings, "spoke/%7").await,
+            "parse_config.py newestThing old_name"
+        );
+        spoke.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_remote_vocabulary_is_empty() {
+        let settings = peer_settings("http://127.0.0.1:0");
+        assert_eq!(super::pane_vocabulary(&settings, "spoke/%7").await, "");
+    }
+
+    #[tokio::test]
+    async fn remote_api_requests_are_forwarded_and_their_answers_relayed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake spoke");
+        let address = listener.local_addr().expect("fake spoke address");
+        let requests = [
+            (Method::GET, "/api/projects?q=aye&host=SPOKE", ""),
+            (Method::GET, "/api/pane?id=spoke%2F%257", ""),
+            (Method::GET, "/api/session?pane=spoke%2F%257", ""),
+            (Method::GET, "/api/message?pane=spoke%2F%257&ref=0%3A0", ""),
+            (
+                Method::GET,
+                "/api/files/preview?pane=spoke%2F%257&path=notes.md&line=2",
+                "",
+            ),
+            (
+                Method::POST,
+                "/api/files/resolve",
+                r#"{"pane":"spoke/%7","reference":"notes.md"}"#,
+            ),
+            (
+                Method::POST,
+                "/api/resize",
+                r#"{"pane":"spoke/%7","cols":80,"rows":24}"#,
+            ),
+            (Method::GET, "/api/prompt?pane=spoke%2F%257", ""),
+            (
+                Method::POST,
+                "/api/answer",
+                r#"{"pane":"spoke/%7","answer":"yes"}"#,
+            ),
+            (
+                Method::POST,
+                "/api/send?trace=one%20two",
+                r#"{"pane":"spoke/%7","text":"hello"}"#,
+            ),
+            (Method::POST, "/api/kill", r#"{"pane":"spoke/%7"}"#),
+            (
+                Method::POST,
+                "/api/spawn",
+                r#"{"dir":"/work","agent":"codex","host":"SPOKE"}"#,
+            ),
+        ];
+        let spoke = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for _ in 0..12 {
+                let (mut stream, _) = listener.accept().await.expect("hub connects");
+                let mut request = Vec::new();
+                loop {
+                    let mut part = [0; 512];
+                    let read = stream.read(&mut part).await.expect("read request");
+                    assert_ne!(read, 0, "complete request arrives");
+                    request.extend_from_slice(&part[..read]);
+                    let Some(headers_end) = request.windows(4).position(|part| part == b"\r\n\r\n")
+                    else {
+                        continue;
+                    };
+                    let headers = String::from_utf8_lossy(&request[..headers_end]);
+                    let length = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length: ")
+                                .and_then(|value| value.parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= headers_end + 4 + length {
+                        break;
+                    }
+                }
+                requests.push(request);
+                stream
+                    .write_all(b"HTTP/1.1 418 Teapot\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"from\":\"spoke\"}")
+                    .await
+                    .expect("answer hub");
+            }
+            requests
+        });
+        let settings = peer_settings(&format!("http://{address}/"));
+        for (method, path, body) in &requests {
+            let response = handle(
+                State(App::over(Arc::clone(&settings))),
+                method.clone(),
+                path.parse().expect("valid URI"),
+                authenticated_headers(),
+                Body::from(*body),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::IM_A_TEAPOT, "{path}");
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                "application/json",
+                "{path}"
+            );
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), 1024)
+                    .await
+                    .unwrap(),
+                r#"{"from":"spoke"}"#,
+                "{path}"
+            );
+        }
+        for (request, (method, path, body)) in spoke
+            .await
+            .expect("fake spoke finishes")
+            .into_iter()
+            .zip(requests)
+        {
+            let request = String::from_utf8(request).expect("request is HTTP text");
+            assert!(request.starts_with(&format!("{method} {path} HTTP/1.1\r\n")));
+            assert!(request.contains("\r\nX-Voice-Token: shared-secret\r\n"));
+            assert!(request.ends_with(body));
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_previews_keep_their_safe_headers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake spoke");
+        let address = listener.local_addr().expect("fake spoke address");
+        let previews: [(&str, &str, &[u8], Option<&str>); 2] = [
+            ("photo.png", "image/png", b"\x89PNG\r\n", None),
+            (
+                "drawing.svg",
+                "image/svg+xml",
+                b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+                Some("sandbox; default-src 'none'"),
+            ),
+        ];
+        let spoke = tokio::spawn(async move {
+            for (path, content_type, body, policy) in previews {
+                let (mut stream, _) = listener.accept().await.expect("hub connects");
+                let mut request = [0; 1024];
+                let read = stream.read(&mut request).await.expect("read request");
+                let request = String::from_utf8_lossy(&request[..read]);
+                assert!(
+                    request.starts_with(&format!(
+                        "GET /api/files/preview?pane=spoke%2F%257&path={path} HTTP/1.1\r\n"
+                    )),
+                    "{request}"
+                );
+                assert!(request.contains("\r\nX-Voice-Token: shared-secret\r\n"));
+                let policy = policy
+                    .map(|value| format!("Content-Security-Policy: {value}\r\n"))
+                    .unwrap_or_default();
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Disposition: inline\r\nX-Content-Type-Options: nosniff\r\n{policy}Content-Length: 999\r\nConnection: close\r\nSet-Cookie: no\r\nX-Unrelated: no\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .expect("send headers");
+                stream.write_all(body).await.expect("send preview");
+            }
+        });
+        let settings = peer_settings(&format!("http://{address}/"));
+
+        for (path, content_type, body, policy) in previews {
+            let response = handle(
+                State(App::over(Arc::clone(&settings))),
+                Method::GET,
+                format!("/api/files/preview?pane=spoke%2F%257&path={path}")
+                    .parse()
+                    .unwrap(),
+                authenticated_headers(),
+                Body::empty(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], content_type);
+            assert_eq!(response.headers()[header::CONTENT_DISPOSITION], "inline");
+            assert_eq!(
+                response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+                "nosniff"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CONTENT_SECURITY_POLICY)
+                    .and_then(|value| value.to_str().ok()),
+                policy
+            );
+            assert!(response.headers().get(header::CONTENT_LENGTH).is_none());
+            assert!(response.headers().get(header::SET_COOKIE).is_none());
+            assert!(response.headers().get("x-unrelated").is_none());
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), 1024)
+                    .await
+                    .unwrap(),
+                body
+            );
+        }
+        spoke.await.expect("fake spoke finishes");
+    }
+
+    #[tokio::test]
+    async fn local_transcript_file_routes_stay_local() {
+        let mut settings = peer_settings("http://127.0.0.1:0");
+        Arc::make_mut(&mut settings).tmux =
+            crate::tmux::Tmux::spelled(&["false"], Duration::from_secs(1));
+        for (method, path, body, status) in [
+            (
+                Method::GET,
+                "/api/message?pane=hub%2F%257&ref=0%3A0",
+                "",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                Method::GET,
+                "/api/files/preview?pane=hub%2F%257&path=notes.md",
+                "",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                Method::POST,
+                "/api/files/resolve",
+                r#"{"pane":"hub/%7","reference":"notes.md"}"#,
+                StatusCode::OK,
+            ),
+        ] {
+            let response = handle(
+                State(App::over(Arc::clone(&settings))),
+                method,
+                path.parse().expect("valid URI"),
+                authenticated_headers(),
+                Body::from(body),
+            )
+            .await;
+            assert_eq!(response.status(), status, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_stream_reaches_the_phone_live_and_owns_the_spoke_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake spoke");
+        let address = listener.local_addr().expect("fake spoke address");
+        let (continue_tx, continue_rx) = tokio::sync::oneshot::channel();
+        let spoke = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("hub connects");
+            let mut request = [0; 1024];
+            let read = stream.read(&mut request).await.expect("read request");
+            assert!(
+                String::from_utf8_lossy(&request[..read])
+                    .starts_with("GET /api/stream?pane=spoke%2F%257 HTTP/1.1\r\n")
+            );
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Accel-Buffering: no\r\nTransfer-Encoding: chunked\r\n\r\nD;event=first\r")
+                .await
+                .expect("first chunk prefix");
+            stream
+                .write_all(b"\ndata: first\n\n\r\n")
+                .await
+                .expect("first event");
+            continue_rx.await.expect("phone consumed first event");
+            stream
+                .write_all(b"E\r\ndata: second\n\n\r\n0\r\nTrace: complete\r\n\r\n")
+                .await
+                .expect("second event");
+        });
+        let settings = peer_settings(&format!("http://{address}/"));
+        let response = handle(
+            State(App::over(settings)),
+            Method::GET,
+            "/api/stream?pane=spoke%2F%257".parse().unwrap(),
+            authenticated_headers(),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/event-stream"
+        );
+        assert_eq!(response.headers()["x-accel-buffering"], "no");
+        assert!(response.headers().get(header::CONTENT_LENGTH).is_none());
+
+        use axum::body::HttpBody as _;
+        let mut body = response.into_body();
+        let mut first = Vec::new();
+        while first.len() < b"data: first\n\n".len() {
+            first.extend_from_slice(
+                &std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx))
+                    .await
+                    .expect("first frame")
+                    .expect("read first frame")
+                    .into_data()
+                    .expect("data frame"),
+            );
+        }
+        assert_eq!(first, b"data: first\n\n");
+        continue_tx.send(()).unwrap();
+        let rest = axum::body::to_bytes(body, 1024).await.expect("spoke EOF");
+        assert_eq!(rest, "data: second\n\n");
+        spoke.await.expect("spoke finished");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let disconnected = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request).await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+                .await
+                .unwrap();
+            assert_eq!(stream.read(&mut request).await.unwrap(), 0);
+        });
+        let response = handle(
+            State(App::over(peer_settings(&format!("http://{address}/")))),
+            Method::GET,
+            "/api/stream?pane=spoke%2F%257".parse().unwrap(),
+            authenticated_headers(),
+            Body::empty(),
+        )
+        .await;
+        drop(response);
+        tokio::time::timeout(Duration::from_secs(1), disconnected)
+            .await
+            .expect("dropping downstream closes upstream")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_resize_keeps_the_resize_body_limit() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake spoke");
+        let address = listener.local_addr().expect("fake spoke address");
+        let mut spoke = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("hub connects");
+            let mut request = Vec::new();
+            loop {
+                let mut part = [0; 4096];
+                let read = stream.read(&mut part).await.expect("read request");
+                request.extend_from_slice(&part[..read]);
+                let Some(headers_end) = request.windows(4).position(|part| part == b"\r\n\r\n")
+                else {
+                    continue;
+                };
+                let length = String::from_utf8_lossy(&request[..headers_end])
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Content-Length: "))
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap();
+                if request.len() >= headers_end + 4 + length {
+                    break;
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 418 Teapot\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .expect("answer hub");
+        });
+        let settings = peer_settings(&format!("http://{address}/"));
+        let body = format!(
+            r#"{{"pane":"spoke/%7","padding":"{}"}}"#,
+            "x".repeat(super::MAX_RESIZE_BODY)
+        );
+        let response = handle(
+            State(App::over(settings)),
+            Method::POST,
+            "/api/resize".parse().unwrap(),
+            authenticated_headers(),
+            Body::from(body),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap(),
+            r#"{"error":"bad json"}"#
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut spoke)
+                .await
+                .is_err()
+        );
+        spoke.abort();
+    }
+
+    #[tokio::test]
+    async fn remote_reads_keep_their_get_and_head_methods() {
+        let settings = peer_settings("http://127.0.0.1:0");
+        for (method, path) in [
+            (Method::POST, "/api/pane?id=spoke%2F%257"),
+            (Method::POST, "/api/prompt?pane=spoke%2F%257"),
+            (Method::POST, "/api/message?pane=spoke%2F%257&ref=0%3A0"),
+            (
+                Method::POST,
+                "/api/files/preview?pane=spoke%2F%257&path=notes.md",
+            ),
+            (Method::GET, "/api/files/resolve?pane=spoke%2F%257"),
+        ] {
+            let response = handle(
+                State(App::over(Arc::clone(&settings))),
+                method,
+                path.parse().unwrap(),
+                authenticated_headers(),
+                Body::empty(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unreachable_remote_api_returns_an_explained_bad_gateway() {
+        // Port zero cannot be a TCP destination, so no parallel test can take it.
+        let settings = peer_settings("http://127.0.0.1:0");
+        let response = handle(
+            State(App::over(settings)),
+            Method::GET,
+            Uri::from_static("/api/pane?id=spoke%2F%257"),
+            authenticated_headers(),
+            Body::empty(),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .expect("read error body");
+        let body = String::from_utf8(body.to_vec()).expect("JSON is text");
+        let reason = body
+            .strip_prefix(r#"{"error":"peer unreachable: "#)
+            .and_then(|body| body.strip_suffix(r#""}"#))
+            .expect("explicit peer-unreachable error");
+        assert!(!reason.is_empty(), "the gateway failure says why");
+    }
 
     // AYEAYE-46 — the spec's "no content length", held as a fact about the
     // response rather than hoped about the wire: the body is a stream whose
@@ -1385,6 +2373,46 @@ mod tests {
         assert!(
             response.body().size_hint().exact().is_none(),
             "an exact size hint is what hyper would turn into a Content-Length"
+        );
+    }
+
+    // AYEAYE-103 — the overview channel uses the same unbuffered, lengthless
+    // response, and Axum's public body seam preserves its snapshot frame.
+    #[tokio::test]
+    async fn the_overview_event_stream_is_an_event_stream_with_no_length() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        sender
+            .send(
+                "event: snapshot\ndata: {\"host\":\"desktop\",\"panes\":[],\"voice\":false}\n\n"
+                    .to_string(),
+            )
+            .await
+            .expect("the frame fits");
+        drop(sender);
+        let response = event_stream(crate::overview::test_frames(receiver));
+        assert_eq!(response.status(), super::StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .expect("a content type"),
+            "text/event-stream"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("x-accel-buffering")
+                .expect("the proxy must not buffer a stream"),
+            "no"
+        );
+        assert!(response.headers().get(header::CONTENT_LENGTH).is_none());
+        use axum::body::HttpBody as _;
+        assert!(response.body().size_hint().exact().is_none());
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 1_024)
+                .await
+                .expect("the in-memory frame is readable"),
+            "event: snapshot\ndata: {\"host\":\"desktop\",\"panes\":[],\"voice\":false}\n\n"
         );
     }
 }

@@ -9,6 +9,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use ayeaye::butler;
 use ayeaye::config::{self, Settings};
 use ayeaye::models;
 use ayeaye::probe;
@@ -25,6 +26,8 @@ fn main() -> ExitCode {
         Some("service") => service_verb(args.get(1).map(String::as_str)),
         Some("model") => model_verb(&args[1..]),
         Some("dictate") => dictate_verb(&args[1..]),
+        Some("butler") => butler_verb(&args[1..]),
+        Some("admin") => admin_verb(&args[1..]),
         Some("setup") => setup_verb(&args[1..]),
         Some("check") => check_verb(),
         None => report(),
@@ -48,6 +51,7 @@ usage: ayeaye [serve [--bind ADDR] [--port N]]
        ayeaye service <install|repair|enable|disable|start|stop|status|remove>
        ayeaye model <ls|choose [speech|cleanup]|use [speech|cleanup] NAME>
        ayeaye dictate <pane> [client-pid]
+       ayeaye butler [opening prompt]
 
   serve      run the HTTP server
   setup      make this computer ready to run ayeaye, and check that it is
@@ -55,6 +59,7 @@ usage: ayeaye [serve [--bind ADDR] [--port N]]
   service    manage the service this binary installs for itself
   model      choose which of the backend's models plays which part
   dictate    toggle dictation for one pane; bind it to a key in tmux
+  butler     talk to a constrained local-model agent that manages this machine
   --version  print the version
   --help     this
 
@@ -79,6 +84,11 @@ environment (AYEAYE_*, or the legacy VOICE_REMOTE_*):
   AYEAYE_CLEANUP_MODEL  which model cleans transcripts; `ayeaye model use cleanup` writes it
   AYEAYE_CLEANUP_PROMPT what the cleanup model is told it is for
   AYEAYE_LLAMA_SWAP     the backend serving both models (default http://127.0.0.1:8080)
+  AYEAYE_BUTLER_BACKEND llama-swap for the butler (otherwise AYEAYE_LLAMA_SWAP)
+  AYEAYE_BUTLER_MODEL   Pi model id (default qwen3.6-35b-a3b)
+  AYEAYE_BUTLER_PI      Pi executable (default pi)
+  AYEAYE_BUTLER_HOMELAB cook-managed homelab checkout (default ~/dev/nas-management)
+  AYEAYE_BUTLER_NTFY    ntfy topic URL for the butler's notify tool (unset disables it)
   AYEAYE_PROJECT_ROOTS  colon-separated roots the picker walks (default ~)
   AYEAYE_PROJECT_DEPTH  how far below a root a project may sit (default 6)
   AYEAYE_PROJECT_BUDGET seconds one walk may spend (default 4)
@@ -88,6 +98,23 @@ environment (AYEAYE_*, or the legacy VOICE_REMOTE_*):
   AYEAYE_NOTIFY_EVERY   seconds between notification checks (default 10)
   AYEAYE_NOTIFY_STATES  states that notify (default blocked,waiting)
   VOICE_PORT            the port the recording agent listens on (default 8787)";
+
+fn butler_verb(args: &[String]) -> ExitCode {
+    match butler::run(args) {
+        Ok(code) => code,
+        Err(why) => complain(&format!("ayeaye: {why}")),
+    }
+}
+
+fn admin_verb(args: &[String]) -> ExitCode {
+    match args {
+        [verb, name] if verb == "service-restart" => match butler::restart_service(name) {
+            Ok(code) => code,
+            Err(why) => complain(&format!("ayeaye: {why}")),
+        },
+        _ => complain("usage: sudo ayeaye admin service-restart UNIT"),
+    }
+}
 
 /// The one line a `--version`-style probe reads.
 ///
@@ -215,8 +242,11 @@ fn serve(args: &[String]) -> ExitCode {
         settings.fits.recover(&settings.tmux, &settings.peers).await;
         let settings = Arc::new(settings);
         eprintln!("ayeaye: {}", notify_config.describe());
-        ayeaye::notify::watcher(Arc::clone(&settings), notify_config);
-        if let Err(why) = server::serve(listener, settings).await {
+        let hub = Arc::new(ayeaye::hub::Hub::new());
+        if !settings.satellite {
+            ayeaye::notify::watcher(Arc::clone(&settings), Arc::clone(&hub), notify_config);
+        }
+        if let Err(why) = server::serve_with_hub(listener, settings, hub).await {
             eprintln!("ayeaye: server stopped: {why}");
             return ExitCode::FAILURE;
         }
@@ -605,34 +635,49 @@ fn setup_verb(args: &[String]) -> ExitCode {
     } else {
         setup::decide(&run, &setup::Assumed(false))
     };
+    let plan = match plan {
+        Ok(plan) => plan,
+        Err(why) => return complain(&format!("ayeaye: {why}")),
+    };
 
-    let cleanup = match models::cleanup_policy(&places.config_file) {
-        Ok(cleanup) => cleanup,
-        Err(why) => return complain(&format!("ayeaye: {why}")),
-    };
-    let settings = match models::settings(&places.config_file) {
-        Ok(settings) => settings,
-        Err(why) => return complain(&format!("ayeaye: {why}")),
-    };
-    let backend = match ayeaye::swap::Swap::at(&settings.backend) {
-        Ok(backend) => backend,
-        Err(why) => return complain(&format!("ayeaye: AYEAYE_LLAMA_SWAP: {why}")),
-    };
-    let mut smoke = match models::RealSmoke::new(&backend, cleanup) {
-        Ok(smoke) => smoke,
-        Err(why) => return complain(&format!("ayeaye: {why}")),
-    };
-    let carried = if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-        setup::carry_out(&plan, &run, Subprocess, &mut smoke, &setup::Tty, &stamp())
-    } else {
+    let carried = if !needs_model_backend(&plan) {
         setup::carry_out(
             &plan,
             &run,
             Subprocess,
-            &mut smoke,
-            &setup::Assumed(flags.yes),
+            &mut NoModels,
+            &setup::Tty,
             &stamp(),
         )
+    } else {
+        let cleanup = match models::cleanup_policy(&places.config_file) {
+            Ok(cleanup) => cleanup,
+            Err(why) => return complain(&format!("ayeaye: {why}")),
+        };
+        let settings = match models::settings(&places.config_file) {
+            Ok(settings) => settings,
+            Err(why) => return complain(&format!("ayeaye: {why}")),
+        };
+        let backend = match ayeaye::swap::Swap::at(&settings.backend) {
+            Ok(backend) => backend,
+            Err(why) => return complain(&format!("ayeaye: AYEAYE_LLAMA_SWAP: {why}")),
+        };
+        let mut smoke = match models::RealSmoke::new(&backend, cleanup) {
+            Ok(smoke) => smoke,
+            Err(why) => return complain(&format!("ayeaye: {why}")),
+        };
+        if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            setup::carry_out(&plan, &run, Subprocess, &mut smoke, &setup::Tty, &stamp())
+        } else {
+            setup::carry_out(
+                &plan,
+                &run,
+                Subprocess,
+                &mut smoke,
+                &setup::Assumed(flags.yes),
+                &stamp(),
+            )
+        }
     };
     let did = match carried {
         Ok(did) => did,
@@ -662,6 +707,22 @@ fn setup_verb(args: &[String]) -> ExitCode {
     match check(&captured, session.as_ref(), &places) {
         Report::Insecure => ExitCode::from(2),
         Report::Unfinished | Report::Fine => ExitCode::SUCCESS,
+    }
+}
+
+fn needs_model_backend(plan: &ayeaye_core::setup::Plan) -> bool {
+    plan.satellite.is_none()
+}
+
+struct NoModels;
+
+impl models::Smoke for NoModels {
+    fn models(&mut self) -> Result<Vec<String>, String> {
+        unreachable!("a satellite plan has no model steps")
+    }
+
+    fn run(&mut self, _role: ayeaye_core::model::Role, _model: &str) -> Result<String, String> {
+        unreachable!("a satellite plan has no model steps")
     }
 }
 
@@ -713,6 +774,16 @@ fn check(
     places: &setup::Places,
 ) -> Report {
     let bind = setup::effective(&places.config_file, "BIND", config::DEFAULT_BIND);
+    let peers = match config::Settings::peers(
+        config::env_then_file(&places.config_file),
+        nodename(&Subprocess),
+    ) {
+        Ok(peers) => peers,
+        Err(why) => {
+            eprintln!("ayeaye: {why}");
+            return Report::Unfinished;
+        }
+    };
     let asking = ayeaye::health::Asking {
         // Read the way the daemon reads it: the environment first, then the
         // file setup wrote, then the default — the same layers `serve` hands
@@ -760,6 +831,7 @@ fn check(
         .map(|name| name.trim().to_string())
         .filter(|name| !name.is_empty())
         .collect(),
+        peers: peers.peers(),
         runner: Subprocess,
     };
 
@@ -983,9 +1055,26 @@ fn stamp() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{layout, nodename, stamp, without_a_service_manager};
+    use super::{layout, needs_model_backend, nodename, stamp, without_a_service_manager};
     use ayeaye::service::{Outcome, Runner};
     use std::cell::RefCell;
+
+    #[test]
+    fn satellite_setup_never_opens_a_model_backend() {
+        let satellite = ayeaye_core::setup::Plan {
+            satellite: Some(ayeaye_core::setup::Satellite {
+                name: "desk".into(),
+                bind: "10.0.0.2".into(),
+                token: "shared".into(),
+            }),
+            ..Default::default()
+        };
+        assert!(!needs_model_backend(&satellite));
+        assert!(
+            needs_model_backend(&Default::default()),
+            "hub behavior stays put"
+        );
+    }
 
     /// A stand-in for `id`.
     struct Answers {

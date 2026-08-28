@@ -11,7 +11,8 @@ use std::collections::BTreeSet;
 
 use crate::json;
 use crate::peer::HostName;
-use crate::prompt::{self, Prompt};
+use crate::peer::PaneId;
+use crate::prompt::{self, Choice, Prompt};
 use crate::session::Kind;
 use crate::session::status::{State, Status};
 use crate::tmux::Pane;
@@ -41,7 +42,78 @@ pub struct Card {
     pub summary: Option<String>,
 }
 
+/// One remote host's last complete overview snapshot.
+///
+/// The hub keeps the cards as JSON because a spoke already made the exact
+/// overview object.  Re-reading it into a second card type would give the two
+/// ends of the peer contract two serializers to keep in lockstep.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Host {
+    pub name: String,
+    pub panes: Vec<String>,
+    pub error: Option<String>,
+}
+
 impl Card {
+    /// Read the exact card object [`body`] writes for a hub consumer.
+    pub fn from_object(text: &str) -> Option<Card> {
+        let value = json::parse(text).ok()?;
+        let string = |name| value.get(name)?.text().map(str::to_owned);
+        let prompt = match value.get("prompt")? {
+            json::Value::Null => None,
+            prompt => Some(Prompt {
+                question: prompt.get("question")?.text()?.to_owned(),
+                options: match prompt.get("options")? {
+                    json::Value::List(options) => options
+                        .iter()
+                        .map(|choice| {
+                            Some(Choice {
+                                key: choice.get("key")?.text()?.to_owned(),
+                                label: choice.get("label")?.text()?.to_owned(),
+                            })
+                        })
+                        .collect::<Option<Vec<_>>>()?,
+                    _ => return None,
+                },
+            }),
+        };
+        Some(Card {
+            pane: Pane {
+                id: PaneId::parse(&string("id")?).ok()?,
+                session: string("session")?,
+                window: string("window")?,
+                name: string("name")?,
+                cmd: string("cmd")?,
+                active: match value.get("active")? {
+                    json::Value::Bool(active) => *active,
+                    _ => return None,
+                },
+            },
+            kind: value
+                .get("kind")
+                .and_then(json::Value::text)
+                .and_then(Kind::of),
+            agent_id: value
+                .get("agent_id")
+                .and_then(json::Value::text)
+                .map(str::to_owned),
+            state: value
+                .get("state")
+                .and_then(json::Value::text)
+                .and_then(State::of),
+            age: match json::member(text, "age")? {
+                "null" => None,
+                age => Some(age.parse().ok()?),
+            },
+            last: string("last")?,
+            prompt,
+            summary: value
+                .get("summary")
+                .and_then(json::Value::text)
+                .map(str::to_owned),
+        })
+    }
+
     /// Merge one pane's three answers into its card.
     ///
     /// The prompt is checked for every pane, not just resolved agents:
@@ -152,6 +224,83 @@ fn notify_array(notify: &BTreeSet<State>) -> String {
     out
 }
 
+/// Add the hub's remote snapshots to an overview body.
+///
+/// With no remotes this returns the local body byte-for-byte: satellites keep
+/// the payload their existing clients know.  With remotes, both this and
+/// [`panes`] consume the same [`Host`] snapshots, so an overview id cannot be
+/// absent from `/api/panes`.
+pub fn merge(body: &str, hosts: &[Host]) -> String {
+    merge_with(body, hosts, Some("voice"))
+}
+
+/// Add the hub's remote snapshots to a `/api/panes` body.
+pub fn panes(body: &str, hosts: &[Host]) -> String {
+    merge_with(body, hosts, None)
+}
+
+fn merge_with(body: &str, hosts: &[Host], voice: Option<&str>) -> String {
+    if hosts.is_empty() {
+        return body.to_string();
+    }
+    let host = json::member(body, "host").unwrap_or("null");
+    let local = json::member(body, "panes").unwrap_or("[]");
+    let local_error = json::member(body, "error");
+    let mut out = format!("{{\"host\":{host},\"panes\":[{}", list_contents(local));
+    for remote in hosts {
+        for pane in &remote.panes {
+            if !out.ends_with('[') {
+                out.push(',');
+            }
+            out.push_str(pane);
+        }
+    }
+    out.push(']');
+    if let Some(voice) = voice.and_then(|name| json::member(body, name)) {
+        out.push_str(&format!(",\"voice\":{voice}"));
+    }
+    if let Some(error) = local_error {
+        out.push_str(&format!(",\"error\":{error}"));
+    }
+    out.push_str(",\"hosts\":[{");
+    out.push_str(&format!("\"host\":{host}"));
+    if let Some(error) = local_error {
+        out.push_str(&format!(",\"error\":{error}"));
+    }
+    out.push('}');
+    for remote in hosts {
+        out.push_str(&format!(",{{\"host\":{}", json::string(&remote.name)));
+        if let Some(error) = &remote.error {
+            out.push_str(&format!(",\"error\":{}", json::string(error)));
+        }
+        out.push('}');
+    }
+    out.push_str("]}");
+    out
+}
+
+fn list_contents(list: &str) -> &str {
+    list.strip_prefix('[')
+        .and_then(|list| list.strip_suffix(']'))
+        .unwrap_or("")
+}
+
+/// Frame the opening overview snapshot.
+pub fn snapshot_event(body: &str) -> String {
+    format!("event: snapshot\ndata: {body}\n\n")
+}
+
+/// Frame the next overview result, retaining a changed snapshot for later
+/// comparisons and keeping an unchanged stream alive with a heartbeat.
+pub fn next_event(previous: &mut String, next: String) -> String {
+    if next == *previous {
+        crate::transcript::PING.to_string()
+    } else {
+        *previous = next;
+        snapshot_event(previous)
+    }
+}
+
 /// One card, in the daemon's field order: the pane's own fields first, then
 /// what is known about it, `null` where nothing is.
 fn card_object(card: &Card) -> String {
@@ -196,7 +345,7 @@ fn named(value: Option<&str>) -> String {
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::{Card, body, order};
+    use super::{Card, Host, body, merge, next_event, order, panes, snapshot_event};
     use crate::peer::{HostName, PaneId};
     use crate::prompt::{Choice, Prompt};
     use crate::session::Kind;
@@ -251,6 +400,16 @@ mod tests {
 
     fn ids(cards: &[Card]) -> Vec<String> {
         cards.iter().map(|card| card.pane.id.qualified()).collect()
+    }
+
+    #[test]
+    fn the_overview_contract_reads_its_own_complete_card() {
+        let card = Card::of(
+            pane("%1", "claude"),
+            Some((Kind::Claude, "abcd1234".into(), status(State::Waiting, 7))),
+            Some(question()),
+        );
+        assert_eq!(Card::from_object(&super::card_object(&card)), Some(card));
     }
 
     // AYEAYE-49 — a prompt overrides the transcript-derived state, which
@@ -445,5 +604,48 @@ mod tests {
 
         let one = body(&host(), &[], false, &BTreeSet::from([State::Gone]), None);
         assert!(one.ends_with(r#""notify":["gone"]}"#), "{one}");
+    }
+
+    #[test]
+    fn overview_events_snapshot_changes_and_heartbeat_when_quiet() {
+        let mut previous = r#"{"host":"desktop","panes":[],"voice":false}"#.to_string();
+        assert_eq!(
+            snapshot_event(&previous),
+            "event: snapshot\ndata: {\"host\":\"desktop\",\"panes\":[],\"voice\":false}\n\n"
+        );
+        assert_eq!(
+            next_event(
+                &mut previous,
+                r#"{"host":"desktop","panes":[{"id":"desktop/%1"}],"voice":false}"#.to_string()
+            ),
+            "event: snapshot\ndata: {\"host\":\"desktop\",\"panes\":[{\"id\":\"desktop/%1\"}],\"voice\":false}\n\n"
+        );
+        let unchanged = previous.clone();
+        assert_eq!(
+            next_event(&mut previous, unchanged),
+            crate::transcript::PING
+        );
+    }
+
+    #[test]
+    fn merged_overview_and_panes_share_remote_card_ids() {
+        let remote = Host {
+            name: "laptop".into(),
+            panes: vec![r#"{"id":"laptop/%2","session":"work"}"#.into()],
+            error: None,
+        };
+        let overview = merge(
+            r#"{"host":"desktop","panes":[{"id":"desktop/%1"}],"voice":true}"#,
+            std::slice::from_ref(&remote),
+        );
+        let pane_list = panes(
+            r#"{"host":"desktop","panes":[{"id":"desktop/%1"}]}"#,
+            &[remote],
+        );
+        for id in ["desktop/%1", "laptop/%2"] {
+            assert!(overview.contains(id), "overview missing {id}: {overview}");
+            assert!(pane_list.contains(id), "panes missing {id}: {pane_list}");
+        }
+        assert!(overview.contains(r#""hosts":[{"host":"desktop"},{"host":"laptop"}]"#));
     }
 }

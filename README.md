@@ -41,6 +41,50 @@ Setup normally installs and starts a user service. Open the address it prints,
 or run directly with `ayeaye serve`. The default is
 `http://127.0.0.1:8911`.
 
+## Multiple hosts: hub and satellites
+
+One ayeaye page can cover tmux sessions on several Tailnet machines. Run one
+**hub**—the server your phone opens—and stock `ayeaye serve` as a **satellite**
+on every other machine. Peer traffic is plain HTTP over the Tailnet, so list
+fixed Tailscale addresses rather than exposing satellites publicly or adding a
+discovery service.
+
+Use one `AYEAYE_TOKEN` for the whole deployment. On each satellite, run
+`ayeaye setup`, choose **satellite**, and enter its name, Tailscale bind address,
+and the value from the hub's `~/.local/state/ayeaye/token`. Satellite setup
+writes `AYEAYE_ROLE=satellite`,
+`AYEAYE_NAME`, and `AYEAYE_BIND`; it skips the service and model questions, so
+start it with `ayeaye serve` or manage it with your existing service tooling.
+The name becomes the host prefix on its pane ids.
+
+When converting an existing hub into a satellite, remove `AYEAYE_PEERS` from
+its settings and restart any inherited ayeaye service after setup. The service
+can keep running the satellite; the restart makes it reread the new role.
+
+On the hub, keep its role as `AYEAYE_ROLE=hub`, give it a distinct
+`AYEAYE_NAME`, and add the satellites to `~/.config/ayeaye/env` as a
+comma-separated `name=http://tailnet-address:port` registry:
+
+```sh
+AYEAYE_ROLE=hub
+AYEAYE_NAME=cachy
+AYEAYE_PEERS=desk=http://100.64.0.12:8911,gpu=http://100.64.0.13:8911
+```
+
+The name on the left of each `AYEAYE_PEERS` entry must exactly match that
+satellite's `AYEAYE_NAME`. Restart the hub after editing the file, then run
+`ayeaye check` on the hub. It authenticates to every satellite's `/api/panes`
+with the shared token, reports unreachable peers, and rejects name mismatches.
+
+The hub merges local and satellite sessions into the overview through each
+satellite's `/api/events` stream. Terminal, transcript, prompt, key, file, and
+session requests remain HTTP-proxied to the named host. An unreachable host
+stays visible with an error row, but stale session cards are removed. Project
+browsing and agent spawning can target any registered host. Notifications and
+voice processing run only on the hub: satellites neither push nor need
+llama-swap or `ffmpeg`; the hub transcribes and cleans speech, then routes the
+resulting text to the satellite.
+
 ## Run the room from your phone
 
 The sessions view derives live state from the agents and their panes—no agent
@@ -131,6 +175,35 @@ AYEAYE_LLAMA_SWAP=https://llama.example.test
 Cleanup is optional. Without `AYEAYE_CLEANUP_MODEL`, dictation types the raw
 transcript, which is what it degrades to when the model is unreachable anyway.
 
+## Butler
+
+`ayeaye butler` starts a deliberately constrained Pi session backed by
+llama-swap. Pi's built-in shell and file tools are disabled; the butler can read
+basic machine and service status, and can restart one systemd service only after
+you confirm the exact unit. The restart crosses sudo through ayeaye's validated
+root-only broker rather than through a general shell.
+
+When a cook-managed homelab checkout is present (`AYEAYE_BUTLER_HOMELAB`,
+default `~/dev/nas-management`), the butler also gets that repo's verb surface:
+fleet or per-service status and logs are free to read, every state-changing
+`cook <service> <action>` requires confirming the exact command, the operator
+runbooks are readable so the model follows the documented procedure instead of
+guessing, and it can push a note to the phone over ntfy or drop longer text to
+paste.gilbert.haus (every device gets the link). The system prompt is
+generated per machine from the services and runbooks that actually exist.
+
+```sh
+AYEAYE_BUTLER_BACKEND=https://llama.example.test \
+AYEAYE_BUTLER_MODEL=qwen3.6-35b-a3b \
+  ayeaye butler
+```
+
+The backend falls back to `AYEAYE_LLAMA_SWAP`, then
+`http://127.0.0.1:8080`. The model defaults to `qwen3.6-35b-a3b`; set
+`AYEAYE_BUTLER_PI` when `pi` is not on `PATH`. Pi must already be installed.
+Service restart currently supports Linux/systemd and uses ordinary sudo policy,
+so the terminal may ask for your password.
+
 The phone records in the web app. For dictation from another SSH client,
 `bin/voice-dictate-setup` prints the client-side setup and `bin/voice-agent`
 captures that device's microphone.
@@ -145,10 +218,9 @@ ayeaye model <ls|choose [speech|cleanup]|use [speech|cleanup] NAME>
 ayeaye dictate <host/pane> [client-pid]
 ```
 
-Run `ayeaye --help` for all settings. Configuration lives at
-`~/.config/ayeaye/env` by default; the access token lives at
-`~/.local/state/ayeaye/token`. `XDG_CONFIG_HOME` and `XDG_STATE_HOME` are
-respected.
+Configuration lives at `~/.config/ayeaye/env` by default; the access token
+lives at `~/.local/state/ayeaye/token`. `XDG_CONFIG_HOME` and `XDG_STATE_HOME`
+are respected.
 
 ## Build
 

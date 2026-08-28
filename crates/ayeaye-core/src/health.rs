@@ -436,11 +436,36 @@ pub fn backend(served: Option<&[String]>, wanted: &[&str]) -> Verdict {
     }
 }
 
+/// Whether a configured peer answered with its own configured name.
+pub fn peer(expected: &str, body: Option<&str>) -> (Verdict, Option<String>) {
+    let Some(body) = body else {
+        return (Verdict::Failed, None);
+    };
+    let returned = crate::json::parse(body).ok().and_then(|body| {
+        body.get("host")
+            .and_then(crate::json::Value::text)
+            .map(str::to_string)
+    });
+    match returned.as_deref() {
+        Some(returned) if returned == expected => (Verdict::Passed, None),
+        Some(returned) => (
+            Verdict::Failed,
+            Some(format!(
+                "configured as {expected}, but answered as {returned}"
+            )),
+        ),
+        None => (
+            Verdict::Failed,
+            Some("it did not answer with a host name".to_string()),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         Check, Outcome, Report, Verdict, agents, backend, board, hosts, https, insecure_warning,
-        local, mesh, service, service_claim, tmux, unauthenticated,
+        local, mesh, peer, service, service_claim, tmux, unauthenticated,
     };
 
     /// The captured probe output, reaching this crate the only way it may.
@@ -518,6 +543,22 @@ mod tests {
         report.record(check("a", Verdict::Skipped));
         report.record(check("b", Verdict::Passed));
         assert_eq!(report.outcome(), Outcome::Done);
+    }
+
+    #[test]
+    fn a_peer_must_answer_with_its_configured_name() {
+        assert_eq!(
+            peer("gpu", Some(r#"{"host":"gpu","panes":[]}"#)),
+            (Verdict::Passed, None)
+        );
+        let mismatch = peer("gpu", Some(r#"{"host":"render","panes":[]}"#));
+        assert_eq!(mismatch.0, Verdict::Failed);
+        assert_eq!(
+            mismatch.1.as_deref(),
+            Some("configured as gpu, but answered as render")
+        );
+        assert_eq!(peer("gpu", None).0, Verdict::Failed);
+        assert_eq!(peer("gpu", Some(r#"{"panes":[]}"#)).0, Verdict::Failed);
     }
 
     // AYEAYE-62 — the one assertion in the whole step, and its four answers.

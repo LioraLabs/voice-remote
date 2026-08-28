@@ -283,6 +283,7 @@ fn settings_with(port: u16, cliban: &str) -> Settings {
         // the overview's own assertion of it stays hermetic no matter what
         // is set in the environment the suite happens to run under.
         notify_states: ayeaye_core::notify::wanted(ayeaye_core::notify::DEFAULT_STATES),
+        satellite: false,
     }
 }
 
