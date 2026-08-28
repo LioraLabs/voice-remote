@@ -340,6 +340,12 @@ async fn handle(
         // Like the transcript stream, this is GET only: a HEAD on a body that
         // never ends would promise a lengthless response that cannot finish.
         Route::Events if method == Method::GET => events(settings, Arc::clone(&app.hub)),
+        Route::Api if method == Method::POST && uri.path() == "/api/butler" => {
+            answered(crate::butler::start(&settings).await)
+        }
+        Route::Api if method == Method::POST && uri.path() == "/api/butler/reset" => {
+            answered(crate::butler::reset(&settings).await)
+        }
         Route::Send if method == Method::POST => send(&settings, body).await,
         Route::Api if method == Method::POST => push_write(&app, uri.path(), body).await,
         // GET only, no HEAD: every other read answers HEAD from its GET

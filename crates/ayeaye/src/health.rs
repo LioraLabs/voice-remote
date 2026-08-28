@@ -75,7 +75,7 @@ const SECRET_FILE: &str = "health-request";
 ///
 /// The same two `crate::process` recognises, and the list is here rather than
 /// inline so that adding a third is one edit.
-const AGENTS: &[&str] = &["claude", "codex"];
+const AGENTS: &[&str] = &["claude", "codex", "pi"];
 
 /// An address nobody would ever configure, used to prove ayeaye refuses one.
 ///
