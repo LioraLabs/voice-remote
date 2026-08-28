@@ -669,4 +669,22 @@ mod tests {
         assert!(overview.contains(r#""hosts":[{"host":"desktop"},{"host":"laptop"}]"#));
         assert!(overview.contains(r#""notify":["blocked"]"#));
     }
+
+    #[test]
+    fn peer_merge_keeps_remote_risk_and_local_notify_policy() {
+        let mut remote = Card::of(pane("%2", "claude"), None, Some(question()));
+        remote.risk = Some("confirm".into());
+        let remote = Card::from_object(&super::card_object(&remote)).expect("a relayed card");
+        let overview = merge(
+            r#"{"host":"desktop","panes":[],"voice":true,"notify":["working"]}"#,
+            &[Host {
+                name: "laptop".into(),
+                panes: vec![super::card_object(&remote)],
+                error: None,
+            }],
+        );
+
+        assert!(overview.contains(r#""risk":"confirm""#), "{overview}");
+        assert!(overview.contains(r#""notify":["working"]"#), "{overview}");
+    }
 }
