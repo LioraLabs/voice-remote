@@ -321,6 +321,7 @@ mod tests {
                 question: question.into(),
                 options: Vec::new(),
             }),
+            risk: None,
             summary: None,
         }
     }

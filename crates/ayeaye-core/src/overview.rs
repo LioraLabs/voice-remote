@@ -35,6 +35,9 @@ pub struct Card {
     pub last: String,
     /// The question the pane is stopped on, if it is stopped on one.
     pub prompt: Option<Prompt>,
+    /// A spoke's published risk verdict. Local cards leave this unset and
+    /// classify from their prompt; relayed cards keep the spoke's decision.
+    pub risk: Option<String>,
     /// One sentence this pane can be announced with, for a pane in a state
     /// `crate::summary::announceable` says is worth speaking. `Card::of`
     /// never sets it — the shell computes it afterwards, once, only for the
@@ -59,11 +62,16 @@ impl Card {
     pub fn from_object(text: &str) -> Option<Card> {
         let value = json::parse(text).ok()?;
         let string = |name| value.get(name)?.text().map(str::to_owned);
-        let prompt = match value.get("prompt")? {
-            json::Value::Null => None,
-            prompt => Some(Prompt {
-                question: prompt.get("question")?.text()?.to_owned(),
-                options: match prompt.get("options")? {
+        let (prompt, risk) = match value.get("prompt")? {
+            json::Value::Null => (None, None),
+            prompt => {
+                let risk = prompt.get("risk")?.text()?;
+                if !matches!(risk, "voice" | "confirm" | "desk") {
+                    return None;
+                }
+                (Some(Prompt {
+                    question: prompt.get("question")?.text()?.to_owned(),
+                    options: match prompt.get("options")? {
                     json::Value::List(options) => options
                         .iter()
                         .map(|choice| {
@@ -73,9 +81,10 @@ impl Card {
                             })
                         })
                         .collect::<Option<Vec<_>>>()?,
-                    _ => return None,
-                },
-            }),
+                        _ => return None,
+                    },
+                }), Some(risk.to_owned()))
+            }
         };
         Some(Card {
             pane: Pane {
@@ -107,6 +116,7 @@ impl Card {
             },
             last: string("last")?,
             prompt,
+            risk,
             summary: value
                 .get("summary")
                 .and_then(json::Value::text)
@@ -145,6 +155,7 @@ impl Card {
             age,
             last,
             prompt,
+            risk: None,
             summary: None,
         }
     }
@@ -259,6 +270,11 @@ fn merge_with(body: &str, hosts: &[Host], voice: Option<&str>) -> String {
     if let Some(voice) = voice.and_then(|name| json::member(body, name)) {
         out.push_str(&format!(",\"voice\":{voice}"));
     }
+    if voice.is_some()
+        && let Some(notify) = json::member(body, "notify")
+    {
+        out.push_str(&format!(",\"notify\":{notify}"));
+    }
     if let Some(error) = local_error {
         out.push_str(&format!(",\"error\":{error}"));
     }
@@ -326,7 +342,10 @@ fn card_object(card: &Card) -> String {
         },
         json::string(&card.last),
         match &card.prompt {
-            Some(prompt) => prompt::object(prompt),
+            Some(prompt) => card
+                .risk
+                .as_deref()
+                .map_or_else(|| prompt::object(prompt), |risk| prompt::object_with_risk(prompt, risk)),
             None => "null".to_string(),
         },
         named(card.summary.as_deref()),
@@ -404,11 +423,12 @@ mod tests {
 
     #[test]
     fn the_overview_contract_reads_its_own_complete_card() {
-        let card = Card::of(
+        let mut card = Card::of(
             pane("%1", "claude"),
             Some((Kind::Claude, "abcd1234".into(), status(State::Waiting, 7))),
             Some(question()),
         );
+        card.risk = Some("confirm".into());
         assert_eq!(Card::from_object(&super::card_object(&card)), Some(card));
     }
 
@@ -635,7 +655,7 @@ mod tests {
             error: None,
         };
         let overview = merge(
-            r#"{"host":"desktop","panes":[{"id":"desktop/%1"}],"voice":true}"#,
+            r#"{"host":"desktop","panes":[{"id":"desktop/%1"}],"voice":true,"notify":["blocked"]}"#,
             std::slice::from_ref(&remote),
         );
         let pane_list = panes(
@@ -647,5 +667,6 @@ mod tests {
             assert!(pane_list.contains(id), "panes missing {id}: {pane_list}");
         }
         assert!(overview.contains(r#""hosts":[{"host":"desktop"},{"host":"laptop"}]"#));
+        assert!(overview.contains(r#""notify":["blocked"]"#));
     }
 }

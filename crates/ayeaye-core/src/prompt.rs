@@ -300,6 +300,14 @@ pub fn body(prompt: Option<&Prompt>) -> String {
 /// second `capture-pane`: [`risk::classify`] is a pure function of the same
 /// question and options already in hand, so there is nothing to fetch.
 pub fn object(prompt: &Prompt) -> String {
+    object_with_risk(prompt, risk::classify(prompt).as_str())
+}
+
+/// One prompt object carrying an already-published risk verdict.
+///
+/// Remote cards use this to relay the spoke's verdict byte-for-byte instead
+/// of reclassifying it with a potentially different hub version.
+pub fn object_with_risk(prompt: &Prompt, published_risk: &str) -> String {
     let mut out = format!(
         r#"{{"question":{},"options":["#,
         json::string(&prompt.question)
@@ -316,7 +324,7 @@ pub fn object(prompt: &Prompt) -> String {
     }
     out.push_str(&format!(
         r#"],"risk":{}}}"#,
-        json::string(risk::classify(prompt).as_str())
+        json::string(published_risk)
     ));
     out
 }
