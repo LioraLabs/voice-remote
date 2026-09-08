@@ -7,7 +7,7 @@ use std::process::{Command, ExitCode};
 
 use serde_json::json;
 
-use ayeaye_core::model::settings::DEFAULT_BACKEND;
+use ayeaye_core::model::settings::{DEFAULT_BACKEND, LLAMA_SWAP};
 use ayeaye_core::{agent, json as core_json, quoting};
 
 use crate::agent::Answered;
@@ -27,16 +27,19 @@ pub struct Settings {
 }
 
 impl Settings {
-    pub fn resolve(get: impl Fn(&str) -> Option<String>) -> Settings {
+    /// Bare names, resolved by the caller's lookup: the environment first, then
+    /// the settings file. `home` is separate because it is not an ayeaye
+    /// setting and so carries no prefix.
+    pub fn resolve(get: impl Fn(&str) -> Option<String>, home: &str) -> Settings {
         let value = |name: &str| get(name).filter(|value| !value.trim().is_empty());
         Settings {
-            backend: value("AYEAYE_BUTLER_BACKEND")
-                .or_else(|| value("AYEAYE_LLAMA_SWAP"))
+            backend: value("BUTLER_BACKEND")
+                .or_else(|| value(LLAMA_SWAP))
                 .unwrap_or_else(|| DEFAULT_BACKEND.to_string()),
-            model: value("AYEAYE_BUTLER_MODEL").unwrap_or_else(|| DEFAULT_MODEL.to_string()),
-            pi: value("AYEAYE_BUTLER_PI").unwrap_or_else(|| "pi".to_string()),
-            homelab: value("AYEAYE_BUTLER_HOMELAB")
-                .or_else(|| value("HOME").map(|home| format!("{home}/dev/nas-management")))
+            model: value("BUTLER_MODEL").unwrap_or_else(|| DEFAULT_MODEL.to_string()),
+            pi: value("BUTLER_PI").unwrap_or_else(|| "pi".to_string()),
+            homelab: value("BUTLER_HOMELAB")
+                .or_else(|| (!home.is_empty()).then(|| format!("{home}/dev/nas-management")))
                 .unwrap_or_default(),
         }
     }
@@ -61,7 +64,16 @@ impl fmt::Display for Error {
 
 /// Start Pi with only ayeaye's fixed machine tools.
 pub fn run(args: &[String]) -> Result<ExitCode, Error> {
-    let settings = Settings::resolve(|name| std::env::var(name).ok());
+    // Everything configurable lives in the settings file (or the environment),
+    // so the butler agrees with `ayeaye check` no matter how it was started:
+    // the systemd unit injects the file with `EnvironmentFile=`, a terminal
+    // and the voice app inject nothing.
+    let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    let config_home = env("XDG_CONFIG_HOME")
+        .unwrap_or_else(|| format!("{}/.config", env("HOME").unwrap_or_default()));
+    let config_file = Path::new(&config_home).join("ayeaye/env");
+    let lookup = crate::config::env_then_file(&config_file);
+    let settings = Settings::resolve(&lookup, &env("HOME").unwrap_or_default());
     let root = crate::config::state_dir()
         .ok_or(Error::NoStateDirectory)?
         .join("butler");
@@ -112,13 +124,8 @@ The bash tool runs one command at a time, each confirmed by the user; other home
         .env("AYEAYE_BUTLER_EXE", executable)
         .env("AYEAYE_HOMELAB", &settings.homelab);
     // The ntfy URL is personal, so it lives in the settings file (or the
-    // environment), never in the source. Resolved here so the extension sees
-    // it no matter how the butler was started.
-    let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
-    let config_home =
-        env("XDG_CONFIG_HOME").unwrap_or_else(|| format!("{}/.config", env("HOME").unwrap_or_default()));
-    let config_file = Path::new(&config_home).join("ayeaye/env");
-    if let Some(ntfy) = crate::config::env_then_file(&config_file)("BUTLER_NTFY") {
+    // environment), never in the source.
+    if let Some(ntfy) = lookup("BUTLER_NTFY") {
         command.env("AYEAYE_BUTLER_NTFY", ntfy);
     }
     let status = command
@@ -370,29 +377,43 @@ mod tests {
 
     #[test]
     fn configuration_is_small_and_environment_driven() {
-        let defaults = Settings::resolve(|_| None);
+        let defaults = Settings::resolve(|_| None, "");
         assert_eq!(defaults.backend, DEFAULT_BACKEND);
         assert_eq!(defaults.model, DEFAULT_MODEL);
         assert_eq!(defaults.pi, "pi");
         assert_eq!(defaults.homelab, "");
 
-        let configured = Settings::resolve(|name| match name {
-            "AYEAYE_BUTLER_BACKEND" => Some("https://llama.example".to_string()),
-            "AYEAYE_BUTLER_MODEL" => Some("local-model".to_string()),
-            "AYEAYE_BUTLER_PI" => Some("/opt/pi".to_string()),
-            "AYEAYE_BUTLER_HOMELAB" => Some("/srv/lab".to_string()),
-            _ => None,
-        });
+        let configured = Settings::resolve(
+            |name| match name {
+                "BUTLER_BACKEND" => Some("https://llama.example".to_string()),
+                "BUTLER_MODEL" => Some("local-model".to_string()),
+                "BUTLER_PI" => Some("/opt/pi".to_string()),
+                "BUTLER_HOMELAB" => Some("/srv/lab".to_string()),
+                _ => None,
+            },
+            "/home/alex",
+        );
         assert_eq!(configured.backend, "https://llama.example");
         assert_eq!(configured.model, "local-model");
         assert_eq!(configured.pi, "/opt/pi");
         assert_eq!(configured.homelab, "/srv/lab");
 
-        let home_derived = Settings::resolve(|name| match name {
-            "HOME" => Some("/home/alex".to_string()),
-            _ => None,
-        });
+        let home_derived = Settings::resolve(|_| None, "/home/alex");
         assert_eq!(home_derived.homelab, "/home/alex/dev/nas-management");
+    }
+
+    // The regression: the butler dialled the 127.0.0.1:8080 default and
+    // reported "Connection error" because it read only the process
+    // environment, so an `AYEAYE_LLAMA_SWAP=` line in the settings file --
+    // which every other path honours -- was invisible to it.
+    #[test]
+    fn the_settings_file_supplies_the_backend() {
+        let file = "AYEAYE_LLAMA_SWAP=http://100.107.204.86:8913\n";
+        let settings = Settings::resolve(
+            |name| crate::config::layered(name, |_| None, file),
+            "/home/alex",
+        );
+        assert_eq!(settings.backend, "http://100.107.204.86:8913");
     }
 
     // The prompt tells the model only what this machine can actually do:
