@@ -47,7 +47,9 @@ impl Tmux {
     /// The tmux this machine's panes are on.
     pub fn new() -> Tmux {
         Tmux {
-            argv: vec!["tmux".to_string()],
+            // LaunchAgents may have no UTF-8 locale. Without -u, tmux replaces
+            // our tab delimiters and non-ASCII names with underscores.
+            argv: vec!["tmux".to_string(), "-u".to_string()],
             limit: LIMIT,
             submit_delay: SUBMIT_DELAY,
         }
@@ -226,5 +228,45 @@ impl fmt::Display for Trouble {
             Trouble::NotRun(why) => write!(out, "tmux: {why}"),
             Trouble::Refused(said) => write!(out, "tmux: {}", said.trim()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_client_preserves_fields_without_a_utf8_locale() {
+        let tmux = Tmux::new();
+        let socket = format!("ayeaye-test-utf8-{}", std::process::id());
+        let run = |args: &[&str]| {
+            std::process::Command::new(&tmux.argv[0])
+                .args(&tmux.argv[1..])
+                .args(["-f", "/dev/null", "-L", &socket])
+                .args(args)
+                .env_remove("TMUX")
+                .env("LC_ALL", "C")
+                .env("LANG", "C")
+                .output()
+        };
+        let Ok(created) = run(&["new-session", "-d", "-s", "my_project é", "/bin/sh"]) else {
+            eprintln!("skipped: tmux is unavailable");
+            return;
+        };
+        let listed = run(&["list-sessions", "-F", SESSION_FORMAT]).unwrap();
+        let panes = run(&["list-panes", "-a", "-F", PANE_FORMAT]).unwrap();
+        let _ = run(&["kill-server"]);
+        assert!(created.status.success(), "{:?}", created.stderr);
+        assert!(listed.status.success(), "{:?}", listed.stderr);
+        assert!(panes.status.success(), "{:?}", panes.stderr);
+        let sessions = ayeaye_core::tmux::sessions(&String::from_utf8_lossy(&listed.stdout));
+        assert_eq!(sessions.len(), 1, "{:?}", listed.stdout);
+        assert_eq!(sessions[0].name, "my_project é");
+        let panes = ayeaye_core::tmux::panes(
+            &HostName::new("workmac").unwrap(),
+            &String::from_utf8_lossy(&panes.stdout),
+        );
+        assert_eq!(panes.len(), 1);
+        assert_eq!(panes[0].session, "my_project é");
     }
 }
