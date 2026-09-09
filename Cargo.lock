@@ -91,7 +91,7 @@ dependencies = [
 
 [[package]]
 name = "ayeaye"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "axum",
  "ayeaye-core",
@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "ayeaye-core"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "aes-gcm",
  "base64",
@@ -181,7 +181,7 @@ checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
 
 [[package]]
 name = "constitution"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "toml",
 ]

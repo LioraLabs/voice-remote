@@ -54,6 +54,16 @@ const MARKED: usize = 8;
 /// else's status bar.
 const HEX_HEAD: usize = 8;
 
+/// Native Claude installs use a version as the executable basename on macOS.
+/// This is only a lookup hint; the process and session record must still agree.
+pub fn native_command(command: &str) -> bool {
+    let parts: Vec<_> = command.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
 /// Whether `id` is a session id claude could have written.
 ///
 /// **This is a security control, not a formatting nicety.** The id comes out of

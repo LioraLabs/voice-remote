@@ -186,6 +186,9 @@ impl Agents {
             return Behind::Nothing;
         };
         match Kind::of(command.trim()) {
+            None if claude::native_command(command.trim()) => self
+                .claude(processes, pane_pid)
+                .map_or(Behind::Nothing, Behind::Found),
             None => Behind::Nothing,
             Some(Kind::Codex) => match self.codex(processes, pane_pid) {
                 Some(session) => Behind::Found(session),
@@ -802,6 +805,54 @@ mod tests {
         assert_eq!(session.kind, Kind::Claude);
         assert_eq!(session.id, "0123abcd");
         assert_eq!(session.path, transcript.to_string_lossy());
+    }
+
+    #[test]
+    fn a_version_named_pane_requires_a_verified_claude_session() {
+        let home = Home::new("native-claude");
+        let fake = Fake::pane("claude").started(200, STARTED);
+        let said = "2.1.266\t100\n";
+        assert_eq!(home.agents().behind_process(&fake, said), Behind::Nothing);
+
+        home.claude_session(200, CLAUDE_ID, STARTED);
+        assert_eq!(home.agents().behind_process(&fake, said), Behind::Nothing);
+        let transcript = home.transcript("-dev-thing", &format!("{CLAUDE_ID}.jsonl"));
+        assert_eq!(
+            home.agents().behind_process(&fake, said),
+            Behind::Found(ayeaye_core::session::Session::new(
+                Kind::Claude,
+                CLAUDE_ID,
+                &transcript.to_string_lossy()
+            ))
+        );
+        for command in [
+            "fish",
+            "sh",
+            "2.1",
+            "2..266",
+            ".1.266",
+            "2.1.",
+            "2.1.266.1",
+            "v2.1.266",
+            "2.1.abc",
+        ] {
+            assert_eq!(
+                home.agents()
+                    .behind_process(&fake, &format!("{command}\t100")),
+                Behind::Nothing,
+                "{command}"
+            );
+        }
+        for name in ["2.1.266", "codex", "fish"] {
+            assert_eq!(
+                home.agents()
+                    .behind_process(&Fake::pane(name).started(200, STARTED), said),
+                Behind::Nothing,
+                "the actual child must be claude"
+            );
+        }
+        home.claude_session(200, CLAUDE_ID, STARTED - 86_400.0);
+        assert_eq!(home.agents().behind_process(&fake, said), Behind::Nothing);
     }
 
     // AYEAYE-45 — a claude too old to write a session file is not "no session":
