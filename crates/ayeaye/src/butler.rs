@@ -122,6 +122,7 @@ The bash tool runs one command at a time, each confirmed by the user; other home
         .args(args)
         .env("PI_CODING_AGENT_DIR", root.join("pi"))
         .env("AYEAYE_BUTLER_EXE", executable)
+        .env("AYEAYE_BUTLER_BACKEND", &settings.backend)
         .env("AYEAYE_HOMELAB", &settings.homelab);
     // The ntfy URL is personal, so it lives in the settings file (or the
     // environment), never in the source.

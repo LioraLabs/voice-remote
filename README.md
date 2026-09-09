@@ -183,6 +183,15 @@ basic machine and service status, and can restart one systemd service only after
 you confirm the exact unit. The restart crosses sudo through ayeaye's validated
 root-only broker rather than through a general shell.
 
+The `clipboard` tool reads desktop text via `wl-paste` (Wayland), `xclip`
+(X11), or `pbpaste` (macOS). Copied PNG/JPEG/WebP/GIF images on Linux and
+HTTPS image links from `paste.gilbert.haus` are interpreted by
+`Qwen3-VL-8b-critic` on the resolved Butler backend; the chat model stays the
+same. It reads at most 10 MiB, refuses redirects, and reports unavailable
+clipboard sessions or image backends. macOS supports text and image links;
+direct image clipboard reads require Linux. Restart Butler after upgrading.
+Run the mocked clipboard check with `node crates/ayeaye/tests/butler-clipboard.mjs`.
+
 When a cook-managed homelab checkout is present (`AYEAYE_BUTLER_HOMELAB`,
 default `~/dev/nas-management`), the butler also gets that repo's verb surface:
 fleet or per-service status and logs are free to read, every state-changing
