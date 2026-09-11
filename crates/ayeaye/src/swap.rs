@@ -25,11 +25,13 @@
 //! a file to do it. The multipart body is therefore assembled here and piped.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use ayeaye_core::Pcm16kMono;
 
 use crate::command::{self, Failed};
+use crate::health::SecretConfig;
 
 /// How long a transcription gets.
 ///
@@ -56,7 +58,12 @@ const BOUNDARY: &str = "----ayeaye-clip-boundary";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Swap {
     base: String,
+    /// The bearer key sent with every request, where the proxy asks for one.
+    key: Option<String>,
 }
+
+/// Distinguishes the key files of requests in flight at the same time.
+static KEY_FILE_SERIAL: AtomicU64 = AtomicU64::new(0);
 
 /// Why a base address is not one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,7 +170,14 @@ impl Swap {
                 }
             }
         };
-        Ok(Swap { base })
+        Ok(Swap { base, key: None })
+    }
+
+    /// The same proxy, asked with a bearer key. `None` sends nothing, which is
+    /// what a llama-swap on the loopback expects.
+    pub fn with_key(mut self, key: Option<String>) -> Swap {
+        self.key = key;
+        self
     }
 
     /// The address, as it would be written back out.
@@ -324,6 +338,26 @@ impl Swap {
             argv.push("--data-binary".to_string());
             argv.push("@-".to_string());
         }
+        // The key goes through a curl configuration file, never an argument:
+        // an argument is in the process list. Held until the request is over,
+        // and deleted then, whichever way the request ends.
+        let _key_file = match &self.key {
+            Some(key) => {
+                let path = std::env::temp_dir().join(format!(
+                    "ayeaye-swap-{}-{}",
+                    std::process::id(),
+                    KEY_FILE_SERIAL.fetch_add(1, Ordering::Relaxed)
+                ));
+                let file = SecretConfig::header_at(path, &format!("Authorization: Bearer {key}"))
+                    .map_err(|why| {
+                    Unreachable::NoAnswer(format!("the key could not be written: {why}"))
+                })?;
+                argv.push("-K".to_string());
+                argv.push(file.path().to_string_lossy().into_owned());
+                Some(file)
+            }
+            None => None,
+        };
         // `--` before the URL: an address is configuration, and configuration
         // that begins with a dash must not become a flag.
         argv.push("--".to_string());

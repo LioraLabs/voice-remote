@@ -110,7 +110,9 @@ What is left here:
   `owner/name` ids.
 - **Where the backend is.** `AYEAYE_LLAMA_SWAP`, defaulting to
   `http://127.0.0.1:8080`. `https://` and a path prefix both work, and a
-  backend on another machine is an ordinary setup.
+  backend on another machine is an ordinary setup. One that asks for a bearer
+  key takes it from `AYEAYE_LLAMA_SWAP_KEY`; a `FAILED` backend line that
+  says HTTP 401 or 403 is a missing or revoked key, not a missing model.
 - **A speech model has to be one.** The proxy will happily list a language
   model, and nothing but the smoke test can tell that it is the wrong kind —
   which is why `choose` runs one. On the llama-swap side a speech model is

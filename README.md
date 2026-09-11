@@ -172,6 +172,10 @@ a path prefix both work, and a backend on another machine is an ordinary setup:
 AYEAYE_LLAMA_SWAP=https://llama.example.test
 ```
 
+If whatever fronts that backend asks for a bearer key, set
+`AYEAYE_LLAMA_SWAP_KEY` and ayeaye sends it as `Authorization: Bearer` on every
+request. It goes through a curl config file, never the command line.
+
 Cleanup is optional. Without `AYEAYE_CLEANUP_MODEL`, dictation types the raw
 transcript, which is what it degrades to when the model is unreachable anyway.
 

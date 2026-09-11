@@ -3358,6 +3358,16 @@ struct FakeSwap {
 
 impl FakeSwap {
     async fn serving(models: &[&str]) -> FakeSwap {
+        FakeSwap::start(models, None).await
+    }
+
+    /// One that refuses every request not carrying `Authorization: Bearer key`
+    /// — a llama-swap behind a keyed front door.
+    async fn gated(models: &[&str], key: &str) -> FakeSwap {
+        FakeSwap::start(models, Some(key.to_string())).await
+    }
+
+    async fn start(models: &[&str], key: Option<String>) -> FakeSwap {
         let body = format!(
             r#"{{"object":"list","data":[{}]}}"#,
             models
@@ -3376,6 +3386,7 @@ impl FakeSwap {
                     return;
                 };
                 let body = body.clone();
+                let key = key.clone();
                 tokio::spawn(async move {
                     use tokio::io::{AsyncReadExt, AsyncWriteExt};
                     // Enough of the request to see the path. curl sends the
@@ -3383,7 +3394,14 @@ impl FakeSwap {
                     let mut buffer = [0u8; 2048];
                     let read = stream.read(&mut buffer).await.unwrap_or(0);
                     let asked = String::from_utf8_lossy(&buffer[..read]).to_string();
-                    let answer = if asked.contains("/v1/models") {
+                    let keyed = key.as_ref().is_none_or(|key| {
+                        asked.contains(&format!("Authorization: Bearer {key}\r\n"))
+                    });
+                    let answer = if !keyed {
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\
+                         Connection: close\r\n\r\n"
+                            .to_string()
+                    } else if asked.contains("/v1/models") {
                         format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
                              Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -3428,6 +3446,37 @@ fn voice(
         converter.to_string(),
         backend,
     )
+}
+
+// AYEAYE-120 — a backend behind a bearer key is asked with it. Without the key
+// the same backend refuses, which is what proves the header was sent.
+#[tokio::test]
+async fn a_keyed_backend_is_asked_with_its_key() {
+    let backend = FakeSwap::gated(&["whisper"], "k-friend").await;
+    let refused = backend.at().models().await;
+    assert!(
+        matches!(
+            refused,
+            Err(ayeaye::swap::Unreachable::Refused { status: 401, .. })
+        ),
+        "without the key: {refused:?}"
+    );
+    let keyed = backend.at().with_key(Some("k-friend".to_string()));
+    let served = keyed.models().await.expect("with the key it answers");
+    assert_eq!(served, vec!["whisper".to_string()]);
+    // The key never reached the command line — the fake saw it only in the
+    // header, so it must have come from the file.
+    let lingering: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+        .expect("a temp dir")
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&format!("ayeaye-swap-{}-", std::process::id()))
+        })
+        .collect();
+    assert!(lingering.is_empty(), "key files left behind: {lingering:?}");
 }
 
 /// A backend on a port nothing listens on.

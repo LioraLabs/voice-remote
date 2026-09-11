@@ -25,6 +25,9 @@ pub const CLEANUP_MODEL: &str = "CLEANUP_MODEL";
 pub const CLEANUP_PROMPT: &str = "CLEANUP_PROMPT";
 /// Where the llama-swap proxy that serves both models listens.
 pub const LLAMA_SWAP: &str = "LLAMA_SWAP";
+/// A bearer key the proxy (or whatever fronts it) asks for. Optional: a
+/// llama-swap on the loopback or a private network asks for none.
+pub const LLAMA_SWAP_KEY: &str = "LLAMA_SWAP_KEY";
 
 /// What the cleanup model is told when nothing says otherwise.
 ///
@@ -60,6 +63,8 @@ pub struct ModelSettings {
     pub cleanup_prompt: String,
     /// Where the proxy serving both of them listens.
     pub backend: String,
+    /// The bearer key that proxy asks for, where it asks for one.
+    pub key: Option<String>,
 }
 
 /// Why a configuration could not be read.
@@ -139,6 +144,7 @@ impl ModelSettings {
             cleanup_prompt: value(CLEANUP_PROMPT)
                 .unwrap_or_else(|| DEFAULT_CLEANUP_PROMPT.to_string()),
             backend: name(LLAMA_SWAP).unwrap_or_else(|| DEFAULT_BACKEND.to_string()),
+            key: name(LLAMA_SWAP_KEY),
         })
     }
 }
@@ -301,6 +307,20 @@ mod tests {
 
     fn no_env(_: &str) -> Option<String> {
         None
+    }
+
+    // AYEAYE-120 — a key is read like the address, and an empty one is none:
+    // a backend on the loopback asks for nothing, and `AYEAYE_LLAMA_SWAP_KEY=`
+    // left in the file must not send `Bearer ` to it.
+    #[test]
+    fn a_backend_key_is_optional_and_empty_is_none() {
+        let none = ModelSettings::resolve(no_env, "").expect("resolves");
+        assert_eq!(none.key, None);
+        let blank = ModelSettings::resolve(no_env, "AYEAYE_LLAMA_SWAP_KEY=  \n").expect("resolves");
+        assert_eq!(blank.key, None);
+        let keyed =
+            ModelSettings::resolve(no_env, "AYEAYE_LLAMA_SWAP_KEY=k-friend\n").expect("resolves");
+        assert_eq!(keyed.key.as_deref(), Some("k-friend"));
     }
 
     // AYEAYE-56 — the acceptance criterion, in one test: the environment beats

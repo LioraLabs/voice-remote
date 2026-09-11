@@ -57,6 +57,8 @@ pub struct Asking<'a, R: Runner> {
     pub session: Option<&'a Session>,
     /// Where the inference backend is, as a URL with no trailing slash.
     pub backend: String,
+    /// The bearer key it asks for, where it asks for one.
+    pub backend_key: Option<String>,
     /// The models dictation has been configured to ask it for.
     pub wanted: Vec<String>,
     /// The already validated, ordered deployment registry.
@@ -574,18 +576,27 @@ impl<R: Runner> Asking<'_, R> {
     /// proxy that wants one is behind something that terminates TLS, which this
     /// client could not reach either — see `crate::swap`.
     fn served(&self, url: &str) -> Option<Vec<String>> {
-        let argv: Vec<String> = [
-            "curl",
-            "--silent",
-            "--show-error",
-            "--max-time",
-            TIMEOUT,
-            "--",
-            url,
-        ]
-        .iter()
-        .map(|word| (*word).to_string())
-        .collect();
+        let mut argv: Vec<String> = ["curl", "--silent", "--show-error", "--max-time", TIMEOUT]
+            .iter()
+            .map(|word| (*word).to_string())
+            .collect();
+        // Through a file, like the app's own key: the same rule for the same
+        // reason. Not the app's file, which a health request may be holding.
+        let _key_file = match (&self.backend_key, &self.state_dir) {
+            (Some(key), Some(dir)) => {
+                let file = SecretConfig::header_at(
+                    dir.join("health-backend"),
+                    &format!("Authorization: Bearer {key}"),
+                )
+                .ok()?;
+                argv.push("-K".to_string());
+                argv.push(file.path().to_string_lossy().into_owned());
+                Some(file)
+            }
+            _ => None,
+        };
+        argv.push("--".to_string());
+        argv.push(url.to_string());
         let asked = self.runner.run(&argv);
         if !asked.ok {
             return None;
@@ -681,8 +692,15 @@ pub struct SecretConfig {
 impl SecretConfig {
     /// Write one, or say why not.
     pub fn write(dir: &Path, token: &str) -> Result<SecretConfig, String> {
-        std::fs::create_dir_all(dir).map_err(|why| format!("create {}: {why}", dir.display()))?;
-        let path = dir.join(SECRET_FILE);
+        SecretConfig::header_at(dir.join(SECRET_FILE), &format!("X-Voice-Token: {token}"))
+    }
+
+    /// One header line, at a path of the caller's choosing.
+    pub fn header_at(path: PathBuf, header: &str) -> Result<SecretConfig, String> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|why| format!("create {}: {why}", dir.display()))?;
+        }
         let _ = std::fs::remove_file(&path);
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -694,7 +712,7 @@ impl SecretConfig {
         let mut file = options
             .open(&path)
             .map_err(|why| format!("write {}: {why}", path.display()))?;
-        writeln!(file, "header = \"X-Voice-Token: {token}\"")
+        writeln!(file, "header = \"{header}\"")
             .map_err(|why| format!("write {}: {why}", path.display()))?;
         Ok(SecretConfig { path })
     }
@@ -813,6 +831,7 @@ mod tests {
             captured,
             session: None,
             backend: "http://127.0.0.1:8080".to_string(),
+            backend_key: None,
             wanted: Vec::new(),
             peers: &[],
             runner,

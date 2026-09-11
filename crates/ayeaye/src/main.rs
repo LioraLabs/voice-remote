@@ -84,6 +84,7 @@ environment (AYEAYE_*, or the legacy VOICE_REMOTE_*):
   AYEAYE_CLEANUP_MODEL  which model cleans transcripts; `ayeaye model use cleanup` writes it
   AYEAYE_CLEANUP_PROMPT what the cleanup model is told it is for
   AYEAYE_LLAMA_SWAP     the backend serving both models (default http://127.0.0.1:8080)
+  AYEAYE_LLAMA_SWAP_KEY bearer key that backend asks for, if it asks for one
   AYEAYE_BUTLER_BACKEND llama-swap for the butler (otherwise AYEAYE_LLAMA_SWAP)
   AYEAYE_BUTLER_MODEL   Pi model id (default qwen3.6-35b-a3b)
   AYEAYE_BUTLER_PI      Pi executable (default pi)
@@ -175,7 +176,7 @@ fn serve(args: &[String]) -> ExitCode {
     // fell back to a default because somebody typed `https://` would look
     // configured and fail at the first dictation.
     let backend = match ayeaye::swap::Swap::at(&models.backend) {
-        Ok(backend) => backend,
+        Ok(backend) => backend.with_key(models.key.clone()),
         Err(why) => return complain(&format!("ayeaye: AYEAYE_LLAMA_SWAP: {why}")),
     };
     let voice = Arc::new(ayeaye::dictate::Voice::new(
@@ -270,7 +271,7 @@ fn model_verb(args: &[String]) -> ExitCode {
         Err(why) => return complain(&format!("ayeaye: {why}")),
     };
     let backend = match ayeaye::swap::Swap::at(&settings.backend) {
-        Ok(backend) => backend,
+        Ok(backend) => backend.with_key(settings.key.clone()),
         Err(why) => return complain(&format!("ayeaye: AYEAYE_LLAMA_SWAP: {why}")),
     };
     let policy = match models::cleanup_policy(&config_file) {
@@ -451,7 +452,7 @@ fn dictate_verb(args: &[String]) -> ExitCode {
         Err(why) => return complain(&format!("ayeaye: {why}")),
     };
     let backend = match ayeaye::swap::Swap::at(&models.backend) {
-        Ok(backend) => backend,
+        Ok(backend) => backend.with_key(models.key.clone()),
         Err(why) => return complain(&format!("ayeaye: AYEAYE_LLAMA_SWAP: {why}")),
     };
 
@@ -659,7 +660,7 @@ fn setup_verb(args: &[String]) -> ExitCode {
             Err(why) => return complain(&format!("ayeaye: {why}")),
         };
         let backend = match ayeaye::swap::Swap::at(&settings.backend) {
-            Ok(backend) => backend,
+            Ok(backend) => backend.with_key(settings.key.clone()),
             Err(why) => return complain(&format!("ayeaye: AYEAYE_LLAMA_SWAP: {why}")),
         };
         let mut smoke = match models::RealSmoke::new(&backend, cleanup) {
@@ -820,6 +821,13 @@ fn check(
         )
         .trim_end_matches('/')
         .to_string(),
+        backend_key: Some(setup::effective(
+            &places.config_file,
+            settings::LLAMA_SWAP_KEY,
+            "",
+        ))
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty()),
         // The core's own names for these, not a second spelling of them: a
         // check reading `SPEECH_MODEL` while the daemon reads something else
         // would report on a setting nobody set.

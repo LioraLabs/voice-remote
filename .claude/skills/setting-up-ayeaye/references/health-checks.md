@@ -57,6 +57,9 @@ what the proxy does serve — so the fix is either a `models:` entry on that sid
 or `ayeaye model use speech|cleanup NAME` on this one.
 `unknown`: nothing answered at the address. Is llama-swap running, and is
 `AYEAYE_LLAMA_SWAP` pointing at it? It defaults to `http://127.0.0.1:8080`.
+A backend behind a keyed front door answers 401 or 403 without the right
+`AYEAYE_LLAMA_SWAP_KEY`, and that reads as nothing served — check the key
+before the models.
 `skipped`: no model is configured at all, which is a text-only machine — a
 legitimate way to run ayeaye, not a fault.
 
