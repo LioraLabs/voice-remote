@@ -25,8 +25,8 @@
 
 # --- determinants -------------------------------------------------------
 
-probe fixtures
-    files { "tests/fixtures/*/*" }
+files fixtures
+    "tests/fixtures/*/*"
 
 # The artifact is `git archive HEAD`, so its determinant is the commit, not the
 # working tree. Sealing it on file contents looked right and was not: adding
@@ -38,11 +38,11 @@ probe commit
 # The release scripts are how the artifacts get made, so a changed script must
 # remake them: without this, an edited release-archive.sh replays yesterday's
 # tarball out of the store and the edit looks like it did nothing.
-probe scripts
-    files { "scripts/*.sh" }
+files scripts
+    "scripts/*.sh"
 
-probe installer
-    files { "install.sh" }
+files installer
+    "install.sh"
 
 # Every input to `cargo test --workspace`. cargo iterates the workspace, not a
 # file list, so none of this appears on the command line and nothing else would
@@ -70,8 +70,8 @@ probe installer
 # entry - the ratchet's whole verb - changes what the suite refuses while
 # matching no glob here. Named explicitly or the ratchet only turns when a
 # .rs file happens to move with it.
-probe rust
-    files { "Cargo.toml" "Cargo.lock" "crates/*/*.rs" "crates/**/*.rs" "crates/*/Cargo.toml" "share/*" "crates/**/tests/fixtures/*" "crates/constitution/waivers.toml" }
+files rust
+    "Cargo.toml" "Cargo.lock" "crates/*/*.rs" "crates/**/*.rs" "crates/*/Cargo.toml" "share/*" "crates/**/tests/fixtures/*" "crates/constitution/waivers.toml"
 
 # The compiler is a determinant of what the suite says: a lint that fires on
 # one toolchain and not the next is exactly the drift `-D warnings` exists to
@@ -84,8 +84,8 @@ probe rust
 probe rust:toolchain
     { rustc --version --verbose && cargo clippy --version }
 
-probe rust:tools
-    tools { cargo rustc cargo-clippy }
+tools rust:tools
+    cargo rustc cargo-clippy
 
 # --- the suite ----------------------------------------------------------
 # The Rust workspace is one unit, not one per crate: cargo already builds the
@@ -104,7 +104,6 @@ probe rust:tools
 # moved.
 
 recipe rust-suite
-    ingredients "Cargo.toml"
     seal rust
     seal rust:toolchain
     seal rust:tools
@@ -117,7 +116,6 @@ recipe rust-suite
 # `fixtures` for the same reason as above: --all-targets compiles the tests, and
 # the tests `include_str!` the captured units.
 recipe rust-lint
-    ingredients "Cargo.toml"
     seal rust
     seal rust:toolchain
     seal rust:tools
@@ -125,7 +123,7 @@ recipe rust-lint
     test { cargo clippy --workspace --all-targets --locked -- -D warnings }
 
 recipe installer-suite
-    ingredients "tests/install.sh"
+    gather "tests/install.sh"
     seal installer
     test { sh $<in> }
 
@@ -134,11 +132,10 @@ recipe installer-suite
 # The gate reads the crate manifest and its lockfile as version claims, so
 # they must reseal it: without this, a drifted Cargo.toml would replay the
 # cached green from before the drift.
-probe manifest
-    files { "Cargo.toml" "Cargo.lock" }
+files manifest
+    "Cargo.toml" "Cargo.lock"
 
 recipe release-version
-    ingredients "scripts/check-release-version.sh"
     seal scripts
     seal manifest
     test { bash scripts/check-release-version.sh v0.6.3 }
